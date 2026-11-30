@@ -9,7 +9,7 @@ use super::super::app::{
 };
 use super::super::hit_map::{ClickTarget, HitMap, ScrollTarget};
 use super::{build_clickable_row_line, build_modal_clickable_row_line, centered_rect};
-use crate::config::{Config, PowerAction, Sensitivity};
+use crate::config::{Config, GraceUrgency, PowerAction, Sensitivity};
 
 pub(crate) fn render_settings(app: &TuiApp, area: Rect, buf: &mut Buffer, hit_map: &mut HitMap) {
     if area.width < 10 || area.height < 5 {
@@ -34,7 +34,7 @@ pub(crate) fn render_settings(app: &TuiApp, area: Rect, buf: &mut Buffer, hit_ma
 
     let left_chunks = Layout::default()
         .direction(Direction::Vertical)
-        .constraints([Constraint::Length(11), Constraint::Min(6)])
+        .constraints([Constraint::Length(12), Constraint::Min(6)])
         .split(col_chunks[0]);
 
     render_core_preferences(app, left_chunks[0], buf, hit_map);
@@ -179,6 +179,12 @@ fn core_preference_value(cfg: &Config, pref: CorePreference) -> String {
                 format!("Off {}-{}", cfg.schedule.start, cfg.schedule.end)
             }
         }
+        CorePreference::GraceUrgency => match cfg.notifications.grace_urgency {
+            GraceUrgency::Auto => "Auto",
+            GraceUrgency::Normal => "Normal",
+            GraceUrgency::Critical => "Critical",
+        }
+        .to_string(),
     }
 }
 

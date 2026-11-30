@@ -6,7 +6,7 @@ use std::str::FromStr;
 use tracing_subscriber::EnvFilter;
 
 use super::schema::{
-    Config, ConfigError, DetectionAdvancedConfig, LogFormat, LogLevel, PowerAction,
+    Config, ConfigError, DetectionAdvancedConfig, GraceUrgency, LogFormat, LogLevel, PowerAction,
     RawSamplesRetention, SessionEpochsRetention,
 };
 use super::template::DEFAULT_CONFIG_TEMPLATE;
@@ -263,6 +263,10 @@ fn apply_env_overrides(config: &mut Config, env: &dyn EnvSource) -> Result<(), C
     if let Some(val) = non_empty_env(env, "BPMUTE_NOTIFICATIONS_CONNECTION_LIFECYCLE") {
         config.notifications.connection_lifecycle =
             parse_env_bool("BPMUTE_NOTIFICATIONS_CONNECTION_LIFECYCLE", &val)?;
+    }
+    if let Some(val) = non_empty_env(env, "BPMUTE_NOTIFICATIONS_GRACE_URGENCY") {
+        config.notifications.grace_urgency =
+            parse_env::<GraceUrgency>("BPMUTE_NOTIFICATIONS_GRACE_URGENCY", &val)?;
     }
 
     if let Some(val) = non_empty_env(env, "BPMUTE_RETENTION_RAW_SAMPLES_DAYS") {

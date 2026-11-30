@@ -7,8 +7,8 @@ use toml_edit::{Array, DocumentMut, Item, Table, Value};
 
 use super::loader::{CliOverrides, LoadedConfig};
 use super::schema::{
-    ClockTime, ConfigError, LogFormat, LogLevel, PowerAction, RawSamplesRetention, Sensitivity,
-    SessionEpochsRetention,
+    ClockTime, ConfigError, GraceUrgency, LogFormat, LogLevel, PowerAction, RawSamplesRetention,
+    Sensitivity, SessionEpochsRetention,
 };
 use super::template::DEFAULT_CONFIG_TEMPLATE;
 use crate::paths::EnvSource;
@@ -120,6 +120,7 @@ pub struct ActionsPatch {
 #[serde(default, deny_unknown_fields)]
 pub struct NotificationsPatch {
     pub connection_lifecycle: Option<bool>,
+    pub grace_urgency: Option<GraceUrgency>,
 }
 
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
@@ -343,9 +344,15 @@ fn apply_notifications_patch(
     root: &mut Table,
     notif: &NotificationsPatch,
 ) -> Result<(), ConfigError> {
+    if notif.connection_lifecycle.is_none() && notif.grace_urgency.is_none() {
+        return Ok(());
+    }
+    let table = ensure_table_mut(root, &["notifications"])?;
     if let Some(v) = notif.connection_lifecycle {
-        let table = ensure_table_mut(root, &["notifications"])?;
         set_table_value(table, "connection_lifecycle", Value::from(v));
+    }
+    if let Some(v) = notif.grace_urgency {
+        set_table_value(table, "grace_urgency", Value::from(v.as_str()));
     }
     Ok(())
 }

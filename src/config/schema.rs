@@ -546,17 +546,64 @@ impl ActionsConfig {
     }
 }
 
+/// Notification urgency policy for `Grace Period` desktop alerts (ADR-0017).
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum GraceUrgency {
+    /// `Normal` when `power_action = "none"`, `Critical` for `suspend` or `poweroff`.
+    #[default]
+    Auto,
+    /// Always emit `Grace Period` notifications at `Normal` urgency.
+    Normal,
+    /// Always emit `Grace Period` notifications at `Critical` urgency (surfaces above fullscreen DND).
+    Critical,
+}
+
+impl GraceUrgency {
+    /// Returns the canonical lowercase name.
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::Auto => "auto",
+            Self::Normal => "normal",
+            Self::Critical => "critical",
+        }
+    }
+}
+
+impl fmt::Display for GraceUrgency {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str(self.as_str())
+    }
+}
+
+impl FromStr for GraceUrgency {
+    type Err = String;
+
+    fn from_str(s: &str) -> Result<Self, Self::Err> {
+        match s.trim().to_ascii_lowercase().as_str() {
+            "auto" => Ok(Self::Auto),
+            "normal" => Ok(Self::Normal),
+            "critical" => Ok(Self::Critical),
+            _ => Err(format!(
+                "invalid grace_urgency '{s}': expected auto, normal, or critical"
+            )),
+        }
+    }
+}
+
 /// Desktop notification settings.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(default, deny_unknown_fields)]
 pub struct NotificationsConfig {
     pub connection_lifecycle: bool,
+    pub grace_urgency: GraceUrgency,
 }
 
 impl Default for NotificationsConfig {
     fn default() -> Self {
         Self {
             connection_lifecycle: true,
+            grace_urgency: GraceUrgency::Auto,
         }
     }
 }

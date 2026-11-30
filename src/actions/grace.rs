@@ -3,7 +3,7 @@ use std::time::Duration;
 
 use tokio::sync::mpsc;
 
-use crate::config::{ActionsConfig, PowerAction};
+use crate::config::{ActionsConfig, GraceUrgency, PowerAction};
 use crate::daemon::DaemonClock;
 use crate::idle::IdleProbe;
 use crate::ipc::protocol::GraceTickEvent;
@@ -31,7 +31,21 @@ pub struct GraceRunParams {
     pub session_id: String,
     pub wearable_id: String,
     pub config: ActionsConfig,
+    pub grace_urgency: GraceUrgency,
     pub dry_run: bool,
+}
+
+/// Resolves the notification urgency for a Grace Period from `notifications.grace_urgency`
+/// and `actions.power_action`.
+fn resolve_grace_urgency(grace_urgency: GraceUrgency, power_action: PowerAction) -> Urgency {
+    match grace_urgency {
+        GraceUrgency::Auto => match power_action {
+            PowerAction::None => Urgency::Normal,
+            PowerAction::Suspend | PowerAction::Poweroff => Urgency::Critical,
+        },
+        GraceUrgency::Normal => Urgency::Normal,
+        GraceUrgency::Critical => Urgency::Critical,
+    }
 }
 
 /// Execution outcome of [`GraceCoordinator::run`].
@@ -81,10 +95,7 @@ impl GraceCoordinator {
         let mut remaining_sec = total_sec;
         let mut phase = GracePhase::Countdown;
 
-        let urgency = match params.config.power_action {
-            PowerAction::None => Urgency::Normal,
-            PowerAction::Suspend | PowerAction::Poweroff => Urgency::Critical,
-        };
+        let urgency = resolve_grace_urgency(params.grace_urgency, params.config.power_action);
 
         let mut notif_rx = self.notifier.subscribe_actions();
         let mut active_notice_id = 0;

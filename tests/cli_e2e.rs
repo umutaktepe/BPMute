@@ -354,12 +354,59 @@ async fn real_daemon_cli_config_edit_and_sighup_live_reload_without_dropping_sub
     assert_eq!(show_out.status.code(), Some(0));
     let show_json: Value = serde_json::from_slice(&show_out.stdout).unwrap();
     assert_eq!(show_json["config"]["schema_version"], 1);
+    assert_eq!(
+        show_json["config"]["notifications"]["grace_urgency"],
+        "auto"
+    );
 
-    // `bpmute config edit` with mock EDITOR updating sensitivity to conservative.
+    let show_env_out = base_cli_cmd(&temp)
+        .env("BPMUTE_NOTIFICATIONS_GRACE_URGENCY", "critical")
+        .args(["config", "show", "--json"])
+        .output()
+        .unwrap();
+    assert_eq!(show_env_out.status.code(), Some(0));
+    let show_env_json: Value = serde_json::from_slice(&show_env_out.stdout).unwrap();
+    assert_eq!(
+        show_env_json["config"]["notifications"]["grace_urgency"],
+        "critical"
+    );
+    let show_normal_out = base_cli_cmd(&temp)
+        .env("BPMUTE_NOTIFICATIONS_GRACE_URGENCY", "normal")
+        .args(["config", "show", "--json"])
+        .output()
+        .unwrap();
+    assert_eq!(show_normal_out.status.code(), Some(0));
+    let show_normal_json: Value = serde_json::from_slice(&show_normal_out.stdout).unwrap();
+    assert_eq!(
+        show_normal_json["config"]["notifications"]["grace_urgency"],
+        "normal"
+    );
+    assert_eq!(
+        base_cli_cmd(&temp)
+            .env("BPMUTE_NOTIFICATIONS_GRACE_URGENCY", "normal")
+            .args(["config", "validate"])
+            .output()
+            .unwrap()
+            .status
+            .code(),
+        Some(0)
+    );
+    assert_eq!(
+        base_cli_cmd(&temp)
+            .env("BPMUTE_NOTIFICATIONS_GRACE_URGENCY", "urgent")
+            .args(["config", "validate"])
+            .output()
+            .unwrap()
+            .status
+            .code(),
+        Some(2)
+    );
+
+    // `bpmute config edit` with mock EDITOR updating sensitivity and grace_urgency.
     let ok_editor = temp.path().join("ok-editor.sh");
     fs::write(
         &ok_editor,
-        "#!/bin/sh\nsed -i 's/sensitivity = \"balanced\"/sensitivity = \"conservative\"/' \"$1\"\n",
+        "#!/bin/sh\nsed -i 's/sensitivity = \"balanced\"/sensitivity = \"conservative\"/; s/grace_urgency = \"auto\"/grace_urgency = \"critical\"/' \"$1\"\n",
     )
     .unwrap();
     fs::set_permissions(&ok_editor, fs::Permissions::from_mode(0o755)).unwrap();
@@ -370,6 +417,15 @@ async fn real_daemon_cli_config_edit_and_sighup_live_reload_without_dropping_sub
         .output()
         .unwrap();
     assert_eq!(edit_ok.status.code(), Some(0));
+    assert_eq!(
+        base_cli_cmd(&temp)
+            .args(["config", "validate"])
+            .output()
+            .unwrap()
+            .status
+            .code(),
+        Some(0)
+    );
 
     // Subscribe over real Unix socket BEFORE sending SIGHUP to verify connection persists.
     let mut sub_client = IpcClient::connect(&socket_path).await.unwrap();
@@ -380,7 +436,7 @@ async fn real_daemon_cli_config_edit_and_sighup_live_reload_without_dropping_sub
     let snap = sub_client.next_event().await.unwrap();
     assert_eq!(snap.event, "Snapshot");
 
-    // Send `bpmute config reload` -> picks up conservative + emits ConfigUpdated.
+    // Send `bpmute config reload` -> picks up conservative + critical + emits ConfigUpdated.
     assert_eq!(
         base_cli_cmd(&temp)
             .args(["config", "reload"])
@@ -395,6 +451,10 @@ async fn real_daemon_cli_config_edit_and_sighup_live_reload_without_dropping_sub
     assert_eq!(
         cfg_ev.data["config"]["detection"]["sensitivity"],
         "conservative"
+    );
+    assert_eq!(
+        cfg_ev.data["config"]["notifications"]["grace_urgency"],
+        "critical"
     );
 
     // Corrupt config via mock EDITOR -> `config edit` exits 2.

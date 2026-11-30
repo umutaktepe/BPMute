@@ -9,7 +9,7 @@ use tokio::sync::mpsc;
 use bpmute::actions::fake::FakeNotifier;
 use bpmute::actions::grace::{GraceControlCmd, GraceCoordinator, GraceRunOutcome, GraceRunParams};
 use bpmute::actions::{GraceNoticeSpec, GracePhase};
-use bpmute::config::{ActionsConfig, PowerAction};
+use bpmute::config::{ActionsConfig, GraceUrgency, PowerAction};
 use bpmute::daemon::{DaemonClock, VirtualClock};
 use bpmute::idle::fake::FakeIdleProbe;
 use bpmute::ipc::pubsub::EventBroker;
@@ -43,6 +43,7 @@ async fn test_grace_period_countdown_ticks_and_notification_cadence() {
         session_id: "s1".to_string(),
         wearable_id: "w1".to_string(),
         config,
+        grace_urgency: GraceUrgency::Auto,
         dry_run: false,
     };
 
@@ -116,6 +117,7 @@ async fn test_grace_period_cancel_from_notification() {
         session_id: "s1".to_string(),
         wearable_id: "w1".to_string(),
         config,
+        grace_urgency: GraceUrgency::Auto,
         dry_run: false,
     };
 
@@ -169,6 +171,7 @@ async fn test_grace_period_snooze_from_command() {
         session_id: "s1".to_string(),
         wearable_id: "w1".to_string(),
         config,
+        grace_urgency: GraceUrgency::Auto,
         dry_run: false,
     };
 
@@ -217,6 +220,7 @@ async fn test_grace_period_swipe_dismiss_is_non_cancelling() {
         session_id: "s1".to_string(),
         wearable_id: "w1".to_string(),
         config,
+        grace_urgency: GraceUrgency::Auto,
         dry_run: false,
     };
 
@@ -266,6 +270,7 @@ async fn test_grace_period_asymmetric_signal_lost() {
         session_id: "s1".to_string(),
         wearable_id: "w1".to_string(),
         config,
+        grace_urgency: GraceUrgency::Auto,
         dry_run: false,
     };
 
@@ -311,6 +316,7 @@ async fn test_grace_period_arousal_abort_no_penalty() {
         session_id: "s1".to_string(),
         wearable_id: "w1".to_string(),
         config,
+        grace_urgency: GraceUrgency::Auto,
         dry_run: false,
     };
 
@@ -352,6 +358,7 @@ async fn test_grace_period_early_exit_emits_zero_tick_and_respects_user_dismiss(
         session_id: "s-early".to_string(),
         wearable_id: "w1".to_string(),
         config,
+        grace_urgency: GraceUrgency::Auto,
         dry_run: true,
     };
 
@@ -626,6 +633,7 @@ where
             snooze_duration_min,
             ..ActionsConfig::default()
         },
+        grace_urgency: GraceUrgency::Auto,
         dry_run: false,
     };
 
@@ -890,5 +898,73 @@ async fn test_grace_period_activity_hold_actions_commands_and_dismiss() {
                 })
             ));
         }
+    }
+}
+
+#[tokio::test(start_paused = true)]
+async fn test_grace_period_urgency_resolution_across_all_modes_and_activity_hold() {
+    let cases = [
+        (GraceUrgency::Auto, PowerAction::None, "urg=Normal"),
+        (GraceUrgency::Auto, PowerAction::Suspend, "urg=Critical"),
+        (GraceUrgency::Auto, PowerAction::Poweroff, "urg=Critical"),
+        (GraceUrgency::Normal, PowerAction::None, "urg=Normal"),
+        (GraceUrgency::Normal, PowerAction::Suspend, "urg=Normal"),
+        (GraceUrgency::Normal, PowerAction::Poweroff, "urg=Normal"),
+        (GraceUrgency::Critical, PowerAction::None, "urg=Critical"),
+        (GraceUrgency::Critical, PowerAction::Suspend, "urg=Critical"),
+        (
+            GraceUrgency::Critical,
+            PowerAction::Poweroff,
+            "urg=Critical",
+        ),
+    ];
+
+    for (grace_urgency, power_action, expected_urg_tag) in cases {
+        let clock = Arc::new(VirtualClock::starting_at(
+            DateTime::from_timestamp_millis(1_700_000_000_000).unwrap(),
+        ));
+        let notifier = Arc::new(FakeNotifier::new());
+        let idle_probe = Arc::new(FakeIdleProbe::default());
+        let broker = Arc::new(EventBroker::default());
+        let coordinator = make_coordinator(&notifier, &idle_probe, &clock, &broker);
+        let (_ctrl_tx, ctrl_rx) = mpsc::channel(8);
+
+        let params = GraceRunParams {
+            session_id: format!("s-{grace_urgency}-{power_action}"),
+            wearable_id: "w1".to_string(),
+            config: ActionsConfig {
+                power_action,
+                grace_period_sec: Some(5),
+                ..ActionsConfig::default()
+            },
+            grace_urgency,
+            dry_run: false,
+        };
+
+        // Trigger Activity Hold at t=2s to verify ActivityHold keeps the resolved urgency too.
+        let i_clone = Arc::clone(&idle_probe);
+        tokio::spawn(async move {
+            tokio::time::sleep(Duration::from_secs(2)).await;
+            i_clone.trigger_activity();
+        });
+
+        let _ = coordinator.run(params, ctrl_rx).await;
+        let notices: Vec<_> = notifier
+            .events()
+            .into_iter()
+            .filter(|e| e.starts_with("grace_notice:"))
+            .collect();
+        assert!(
+            !notices.is_empty(),
+            "expected grace notices for {grace_urgency}/{power_action}"
+        );
+        assert!(
+            notices.iter().all(|e| e.contains(expected_urg_tag)),
+            "all countdown and ActivityHold notices for ({grace_urgency}, {power_action}) must carry {expected_urg_tag}; got: {notices:?}"
+        );
+        assert!(
+            notices.iter().any(|e| e.contains("phase=activity_hold")),
+            "expected ActivityHold notice for ({grace_urgency}, {power_action}); got: {notices:?}"
+        );
     }
 }

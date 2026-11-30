@@ -1555,3 +1555,142 @@ async fn test_manual_sleeping_recovery_im_awake_and_snooze_ipc_cli_and_later_ons
         daemon.shutdown().await;
     }
 }
+
+#[tokio::test(start_paused = true)]
+async fn test_live_config_update_and_reload_grace_urgency_propagation() {
+    async fn wait_for_event(
+        sub: &mut IpcClient,
+        name: &str,
+        pred: impl Fn(&serde_json::Value) -> bool,
+    ) -> serde_json::Value {
+        loop {
+            let ev = sub.next_event().await.unwrap();
+            if ev.event == name && pred(&ev.data) {
+                return ev.data;
+            }
+        }
+    }
+
+    let temp = TempDir::new().unwrap();
+    let start_utc = Utc.with_ymd_and_hms(2026, 11, 19, 23, 0, 0).unwrap();
+
+    let executor = Arc::new(FakeActionExecutor::new());
+    executor.set_playing_players(&["org.mpris.MediaPlayer2.vlc"]);
+    let notifier = Arc::new(FakeNotifier::new());
+    let (source, _source_tx) = TestWearableSource::new();
+
+    let actions_cfg = ActionsConfig {
+        power_action: PowerAction::None,
+        grace_period_sec: Some(300),
+        ..ActionsConfig::default()
+    };
+
+    let (daemon, paths, _clock) = spawn_test_daemon(
+        &temp,
+        start_utc,
+        actions_cfg,
+        ScheduleConfig::default(),
+        Arc::clone(&executor),
+        Arc::clone(&notifier),
+        Arc::new(source),
+    )
+    .await;
+
+    let mut sub = IpcClient::connect(&paths.socket_path).await.unwrap();
+    sub.request("daemon.subscribe", json!({})).await.unwrap();
+    let _snap = sub.next_event().await.unwrap();
+
+    let mut rpc = IpcClient::connect(&paths.socket_path).await.unwrap();
+
+    // 1. Default auto + PowerAction::None -> Urgency::Normal
+    let trig1 = rpc
+        .request("monitor.test_trigger", json!({ "grace_sec": 300 }))
+        .await
+        .unwrap();
+    assert_eq!(trig1["test_trigger_started"], true);
+    wait_for_event(&mut sub, "GraceTick", |_| true).await;
+    assert!(
+        notifier
+            .events()
+            .iter()
+            .any(|e| e.contains("grace_notice:") && e.contains("urg=Normal")),
+        "auto + power_action=none must emit Normal urgency: {:?}",
+        notifier.events()
+    );
+    rpc.request("monitor.cancel_grace", json!({}))
+        .await
+        .unwrap();
+    wait_for_event(&mut sub, "GraceTick", |d| d["remaining_sec"] == 0).await;
+    notifier.clear_events();
+
+    // 2. Live config.update to grace_urgency = "critical" -> Urgency::Critical even with power_action = "none"
+    let updated = rpc
+        .request(
+            "config.update",
+            json!({ "notifications": { "grace_urgency": "critical" } }),
+        )
+        .await
+        .unwrap();
+    assert_eq!(
+        updated["config"]["notifications"]["grace_urgency"],
+        "critical"
+    );
+    let cfg_ev = wait_for_event(&mut sub, "ConfigUpdated", |_| true).await;
+    assert_eq!(
+        cfg_ev["config"]["notifications"]["grace_urgency"],
+        "critical"
+    );
+
+    let trig2 = rpc
+        .request("monitor.test_trigger", json!({ "grace_sec": 300 }))
+        .await
+        .unwrap();
+    assert_eq!(trig2["test_trigger_started"], true);
+    wait_for_event(&mut sub, "GraceTick", |_| true).await;
+    assert!(
+        notifier
+            .events()
+            .iter()
+            .any(|e| e.contains("grace_notice:") && e.contains("urg=Critical")),
+        "critical urgency override must emit Critical notice: {:?}",
+        notifier.events()
+    );
+    rpc.request("monitor.cancel_grace", json!({}))
+        .await
+        .unwrap();
+    wait_for_event(&mut sub, "GraceTick", |d| d["remaining_sec"] == 0).await;
+    notifier.clear_events();
+
+    // 3. Disk edit to grace_urgency = "normal" + power_action = "suspend", followed by config.reload -> Urgency::Normal
+    std::fs::write(
+        &paths.config_file,
+        "schema_version = 1\n[actions]\npower_action = \"suspend\"\n[notifications]\ngrace_urgency = \"normal\"\n",
+    )
+    .unwrap();
+    let reloaded = rpc.request("config.reload", json!({})).await.unwrap();
+    assert_eq!(
+        reloaded["config"]["notifications"]["grace_urgency"],
+        "normal"
+    );
+    assert_eq!(reloaded["config"]["actions"]["power_action"], "suspend");
+
+    // Verify confirmed sleep-onset path (handle_confirmed_sleep_onset) also honors reloaded grace_urgency.
+    daemon
+        .core()
+        .handle_confirmed_sleep_onset(start_utc.timestamp_millis() + 60_000)
+        .await;
+    wait_for_event(&mut sub, "GraceTick", |_| true).await;
+    assert!(
+        notifier
+            .events()
+            .iter()
+            .any(|e| e.contains("grace_notice:") && e.contains("urg=Normal")),
+        "normal urgency override with power_action=suspend must emit Normal notice: {:?}",
+        notifier.events()
+    );
+    rpc.request("monitor.cancel_grace", json!({}))
+        .await
+        .unwrap();
+
+    daemon.shutdown().await;
+}

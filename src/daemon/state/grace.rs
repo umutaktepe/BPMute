@@ -341,6 +341,7 @@ impl DaemonCore {
                 session_id: "test-trigger-session".to_string(),
                 wearable_id: "test-trigger-wearable".to_string(),
                 config: cfg,
+                grace_urgency: guard.loaded_config.config.notifications.grace_urgency,
                 dry_run: true,
             };
             (params, eff_sec)
@@ -538,6 +539,7 @@ impl DaemonCore {
             session_id: session_id.clone(),
             wearable_id: wearable_id.clone(),
             config: eff_actions.clone(),
+            grace_urgency: cfg.notifications.grace_urgency,
             dry_run: self.is_dry_run(),
         };
 

@@ -556,6 +556,20 @@ impl TuiApp {
                 ..Default::default()
             })),
             CorePreference::ActiveHours => self.open_active_hours_modal(),
+            CorePreference::GraceUrgency => {
+                let next_urgency = match cfg.notifications.grace_urgency {
+                    crate::config::GraceUrgency::Auto => crate::config::GraceUrgency::Normal,
+                    crate::config::GraceUrgency::Normal => crate::config::GraceUrgency::Critical,
+                    crate::config::GraceUrgency::Critical => crate::config::GraceUrgency::Auto,
+                };
+                Some(TuiCommand::ConfigUpdate(crate::config::ConfigPatch {
+                    notifications: Some(crate::config::NotificationsPatch {
+                        grace_urgency: Some(next_urgency),
+                        ..Default::default()
+                    }),
+                    ..Default::default()
+                }))
+            }
         }
     }
 

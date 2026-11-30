@@ -123,10 +123,11 @@ pub enum CorePreference {
     GracePeriod,
     DryRun,
     ActiveHours,
+    GraceUrgency,
 }
 
 impl CorePreference {
-    pub const ALL: [Self; 7] = [
+    pub const ALL: [Self; 8] = [
         Self::Sensitivity,
         Self::PauseMedia,
         Self::LockScreen,
@@ -134,6 +135,7 @@ impl CorePreference {
         Self::GracePeriod,
         Self::DryRun,
         Self::ActiveHours,
+        Self::GraceUrgency,
     ];
 
     pub const COUNT: usize = Self::ALL.len();
@@ -147,6 +149,7 @@ impl CorePreference {
             Self::GracePeriod => "Grace Period",
             Self::DryRun => "Dry Run",
             Self::ActiveHours => "Active Hours",
+            Self::GraceUrgency => "Grace Urgency",
         }
     }
 

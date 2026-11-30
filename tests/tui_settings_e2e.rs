@@ -6,7 +6,7 @@ use ratatui::Terminal;
 use ratatui::backend::TestBackend;
 
 use bpmute::calibration::{BoundaryReason, CalibrationBoundaryRecord};
-use bpmute::config::{PowerAction, ScheduleConfig, Sensitivity};
+use bpmute::config::{GraceUrgency, PowerAction, ScheduleConfig, Sensitivity};
 use bpmute::sleep_engine::CalibrationMaturity;
 use bpmute::tui::{IpcEvent, ModalState, Tab, TuiApp, TuiCommand, TuiEvent};
 
@@ -245,7 +245,7 @@ fn test_mouse_settings_preferences_two_click_and_wheel() {
     assert_eq!(app.handle_event(mouse_left_click(ls_col + 2, ls_row)), None);
     assert_eq!(app.selected_setting_idx, 2);
 
-    // 5. Mouse-wheel ScrollUp / ScrollDown over Core Preferences moves selected_setting_idx between 0..=6
+    // 5. Mouse-wheel ScrollUp / ScrollDown over Core Preferences moves selected_setting_idx between 0..=7
     assert_eq!(app.handle_event(mouse_scroll_up(ls_col, ls_row)), None);
     assert_eq!(app.selected_setting_idx, 1);
     assert_eq!(app.handle_event(mouse_scroll_up(ls_col, ls_row)), None);
@@ -254,18 +254,18 @@ fn test_mouse_settings_preferences_two_click_and_wheel() {
     assert_eq!(app.handle_event(mouse_scroll_up(ls_col, ls_row)), None);
     assert_eq!(app.selected_setting_idx, 0);
 
-    for expected in 1..=6 {
+    for expected in 1..=7 {
         assert_eq!(app.handle_event(mouse_scroll_down(ls_col, ls_row)), None);
         assert_eq!(app.selected_setting_idx, expected);
     }
-    // Clamps at 6
+    // Clamps at 7
     assert_eq!(app.handle_event(mouse_scroll_down(ls_col, ls_row)), None);
-    assert_eq!(app.selected_setting_idx, 6);
+    assert_eq!(app.selected_setting_idx, 7);
 
     // Scrolling outside Core Preferences (e.g. over System Settings & Storage) does not move selection
     let (stor_col, stor_row) = find_text_coords(buf_off, "System Settings & Storage").unwrap();
     assert_eq!(app.handle_event(mouse_scroll_up(stor_col, stor_row)), None);
-    assert_eq!(app.selected_setting_idx, 6);
+    assert_eq!(app.selected_setting_idx, 7);
 }
 
 #[test]
@@ -1712,6 +1712,121 @@ async fn test_day1_seed_modal_validation_and_real_socket_roundtrip_e2e() {
         a.day1_seed_sleep_hr.is_none()
     })
     .await;
+
+    h.shutdown().await;
+}
+
+#[test]
+fn test_settings_grace_urgency_rendering_cycling_and_ascii() {
+    use bpmute::config::{ConfigPatch, NotificationsPatch};
+
+    let expected_cmd = |urgency| {
+        Some(TuiCommand::ConfigUpdate(ConfigPatch {
+            notifications: Some(NotificationsPatch {
+                grace_urgency: Some(urgency),
+                ..Default::default()
+            }),
+            ..Default::default()
+        }))
+    };
+
+    for (ascii, no_color) in [(false, false), (true, true)] {
+        let mut app = TuiApp::new(false, ascii, no_color);
+        app.daemon_connected = true;
+        app.active_tab = Tab::Settings;
+        app.active_config = Some(bpmute::config::Config::default());
+
+        let mut terminal = Terminal::new(TestBackend::new(80, 24)).unwrap();
+        terminal
+            .draw(|f| app.render(f.area(), f.buffer_mut()))
+            .unwrap();
+        let out = buffer_to_string(terminal.backend().buffer());
+        assert!(
+            out.contains("Grace Urgency") && out.contains("[ Auto ]"),
+            "Settings must render Grace Urgency = Auto (ascii={ascii}):\n{out}"
+        );
+        assert!(
+            out.contains("[Space/Enter] Edit/Toggle"),
+            "Core Preferences hint must remain visible below Grace Urgency at 80x24:\n{out}"
+        );
+        if ascii {
+            assert!(
+                out.is_ascii(),
+                "ASCII Settings output must stay ASCII:\n{out}"
+            );
+        }
+
+        // Two-click HitMap selects row 7, then cycles Auto -> Normal -> Critical -> Auto
+        let (gu_col, gu_row) =
+            find_text_coords(terminal.backend().buffer(), "Grace Urgency").unwrap();
+        assert_eq!(app.handle_event(mouse_left_click(gu_col + 2, gu_row)), None);
+        assert_eq!(app.selected_setting_idx, 7);
+
+        let cmd_normal = app.handle_event(mouse_left_click(gu_col + 2, gu_row));
+        assert_eq!(cmd_normal, expected_cmd(GraceUrgency::Normal));
+
+        let mut cfg_normal = app.active_config.clone().unwrap();
+        cfg_normal.notifications.grace_urgency = GraceUrgency::Normal;
+        app.handle_ipc(IpcEvent::ConfigLoaded(cfg_normal));
+        terminal
+            .draw(|f| app.render(f.area(), f.buffer_mut()))
+            .unwrap();
+        assert!(buffer_to_string(terminal.backend().buffer()).contains("[ Normal ]"));
+
+        let cmd_critical = app.handle_event(TuiEvent::Key(key(KeyCode::Char(' '))));
+        assert_eq!(cmd_critical, expected_cmd(GraceUrgency::Critical));
+
+        let mut cfg_critical = app.active_config.clone().unwrap();
+        cfg_critical.notifications.grace_urgency = GraceUrgency::Critical;
+        app.handle_ipc(IpcEvent::ConfigLoaded(cfg_critical));
+        let mut term_min = Terminal::new(TestBackend::new(60, 18)).unwrap();
+        term_min
+            .draw(|f| app.render(f.area(), f.buffer_mut()))
+            .unwrap();
+        let out_min = buffer_to_string(term_min.backend().buffer());
+        assert!(out_min.contains("Grace Urgency"));
+
+        let cmd_auto = app.handle_event(TuiEvent::Key(key(KeyCode::Enter)));
+        assert_eq!(cmd_auto, expected_cmd(GraceUrgency::Auto));
+    }
+}
+
+#[tokio::test(start_paused = true)]
+async fn test_real_socket_settings_grace_urgency_roundtrip_e2e() {
+    let mut h = RealSocketTuiHarness::spawn(1, false).await;
+
+    h.app.handle_event(TuiEvent::Key(key(KeyCode::Char('4'))));
+    assert_eq!(h.app.active_tab, Tab::Settings);
+    assert_eq!(
+        h.app
+            .active_config
+            .as_ref()
+            .unwrap()
+            .notifications
+            .grace_urgency,
+        GraceUrgency::Auto
+    );
+
+    // Navigate down 7 times to Grace Urgency (index 7)
+    for _ in 0..7 {
+        h.app.handle_event(TuiEvent::Key(key(KeyCode::Char('j'))));
+    }
+    assert_eq!(h.app.selected_setting_idx, 7);
+
+    // Auto -> Normal -> Critical over real Unix socket
+    for expected in [GraceUrgency::Normal, GraceUrgency::Critical] {
+        let cmd = h
+            .app
+            .handle_event(TuiEvent::Key(key(KeyCode::Enter)))
+            .expect("toggling Grace Urgency must emit ConfigUpdate");
+        h.cmd_tx.send(cmd).await.unwrap();
+        wait_for_app_state_with_cmds(&mut h.app, &mut h.event_rx, Some(&h.cmd_tx), |a| {
+            a.active_config
+                .as_ref()
+                .is_some_and(|c| c.notifications.grace_urgency == expected)
+        })
+        .await;
+    }
 
     h.shutdown().await;
 }

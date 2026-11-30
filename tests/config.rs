@@ -3,9 +3,9 @@ use std::os::unix::fs::PermissionsExt;
 
 use bpmute::config::{
     ActionsConfig, ActionsPatch, BluetoothPatch, CliOverrides, ClockTime, Config, ConfigError,
-    ConfigPatch, DetectionPatch, LoadedConfig, LogFormat, LogLevel, PatchField, PowerAction,
-    RawSamplesRetention, RetentionPatch, Sensitivity, SessionEpochsRetention, init_config_file,
-    patch_config_file,
+    ConfigPatch, DetectionPatch, GraceUrgency, LoadedConfig, LogFormat, LogLevel,
+    NotificationsPatch, PatchField, PowerAction, RawSamplesRetention, RetentionPatch, Sensitivity,
+    SessionEpochsRetention, init_config_file, patch_config_file,
 };
 use bpmute::exit_code::ExitCode;
 use bpmute::paths::{MapEnv, ResolvedPaths};
@@ -546,4 +546,93 @@ fn list_env_overrides_and_permission_denied_exit_code_work() {
 
     let perm_err = ConfigError::Io(std::io::Error::from(std::io::ErrorKind::PermissionDenied));
     assert_eq!(perm_err.exit_code(), ExitCode::PermissionOrBackendRefusal);
+}
+
+#[test]
+fn notifications_grace_urgency_defaults_validation_env_and_patch() {
+    let temp = TempDir::new().expect("tempdir");
+    let config_path = temp.path().join("bpmute/config.toml");
+    let env = MapEnv::new();
+    let cli = CliOverrides::default();
+
+    // 1. Default and backward-compatible omission from existing [notifications] section.
+    let loaded_default =
+        LoadedConfig::from_toml_str("schema_version = 1\n", &env, &cli).expect("valid minimal");
+    assert_eq!(
+        loaded_default.config.notifications.grace_urgency,
+        GraceUrgency::Auto
+    );
+
+    let legacy_toml = "schema_version = 1\n[notifications]\nconnection_lifecycle = false\n";
+    let loaded_legacy =
+        LoadedConfig::from_toml_str(legacy_toml, &env, &cli).expect("legacy config valid");
+    assert!(!loaded_legacy.config.notifications.connection_lifecycle);
+    assert_eq!(
+        loaded_legacy.config.notifications.grace_urgency,
+        GraceUrgency::Auto
+    );
+
+    // 2. Template includes grace_urgency = "auto" and parses cleanly.
+    init_config_file(&config_path, false).expect("init succeeds");
+    let template_text = fs::read_to_string(&config_path).unwrap();
+    assert!(template_text.contains("grace_urgency = \"auto\""));
+
+    // 3. All valid TOML values parse, invalid fails with exit 2.
+    for (raw, expected) in [
+        ("auto", GraceUrgency::Auto),
+        ("normal", GraceUrgency::Normal),
+        ("critical", GraceUrgency::Critical),
+    ] {
+        let toml = format!("schema_version = 1\n[notifications]\ngrace_urgency = \"{raw}\"\n");
+        let parsed = LoadedConfig::from_toml_str(&toml, &env, &cli).expect("valid urgency");
+        assert_eq!(parsed.config.notifications.grace_urgency, expected);
+    }
+
+    let bad_toml = "schema_version = 1\n[notifications]\ngrace_urgency = \"urgent\"\n";
+    let err = LoadedConfig::from_toml_str(bad_toml, &env, &cli).expect_err("invalid urgency");
+    assert_eq!(err.exit_code(), ExitCode::UsageOrConfigError);
+
+    // 4. Env override BPMUTE_NOTIFICATIONS_GRACE_URGENCY overrides TOML and validates.
+    let crit_env = MapEnv::new().with("BPMUTE_NOTIFICATIONS_GRACE_URGENCY", "critical");
+    let from_env = LoadedConfig::from_toml_str(
+        "schema_version = 1\n[notifications]\ngrace_urgency = \"normal\"\n",
+        &crit_env,
+        &cli,
+    )
+    .expect("env override should succeed");
+    assert_eq!(
+        from_env.config.notifications.grace_urgency,
+        GraceUrgency::Critical
+    );
+
+    let bad_env = MapEnv::new().with("BPMUTE_NOTIFICATIONS_GRACE_URGENCY", "high");
+    let env_err = LoadedConfig::from_toml_str("schema_version = 1\n", &bad_env, &cli)
+        .expect_err("invalid env urgency must fail");
+    assert_eq!(env_err.exit_code(), ExitCode::UsageOrConfigError);
+
+    // 5. Patching preserves comments and updates notifications.grace_urgency.
+    fs::write(
+        &config_path,
+        "# header\nschema_version = 1\n\n[notifications]\n# keep comment\nconnection_lifecycle = true\ngrace_urgency = \"auto\" # inline\n",
+    )
+    .unwrap();
+    let patch: ConfigPatch =
+        serde_json::from_str(r#"{"notifications": {"grace_urgency": "critical"}}"#)
+            .expect("patch json parses");
+    assert_eq!(
+        patch.notifications,
+        Some(NotificationsPatch {
+            connection_lifecycle: None,
+            grace_urgency: Some(GraceUrgency::Critical),
+        })
+    );
+    let patched = patch_config_file(&config_path, &patch, &env, &cli).expect("patch succeeds");
+    assert_eq!(
+        patched.config.notifications.grace_urgency,
+        GraceUrgency::Critical
+    );
+    let disk = fs::read_to_string(&config_path).unwrap();
+    assert!(disk.contains("# keep comment"));
+    assert!(disk.contains("# inline"));
+    assert!(disk.contains("grace_urgency = \"critical\""));
 }

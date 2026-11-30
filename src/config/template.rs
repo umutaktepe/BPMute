@@ -42,6 +42,8 @@ strict_idle_backend = false
 
 [notifications]
 connection_lifecycle = true
+# Grace Period notification urgency: "auto", "normal", or "critical".
+grace_urgency = "auto"
 
 [retention]
 # 0 (disable raw storage), positive integer days, or "unlimited".

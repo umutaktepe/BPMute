@@ -12,7 +12,7 @@ pub use patch::{
 };
 pub use schema::{
     ActionsConfig, BluetoothConfig, CURRENT_SCHEMA_VERSION, ClockTime, Config, ConfigError,
-    DetectionAdvancedConfig, DetectionConfig, LogFormat, LogLevel, LoggingConfig,
+    DetectionAdvancedConfig, DetectionConfig, GraceUrgency, LogFormat, LogLevel, LoggingConfig,
     NotificationsConfig, PowerAction, RawSamplesRetention, RetentionConfig, ScheduleConfig,
     Sensitivity, SessionEpochsRetention, TuiConfig,
 };
