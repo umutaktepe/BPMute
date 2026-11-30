@@ -6,9 +6,11 @@ use std::time::Duration;
 use chrono::DateTime;
 use tokio::sync::mpsc;
 
-use bpmute::actions::fake::FakeNotifier;
-use bpmute::actions::grace::{GraceControlCmd, GraceCoordinator, GraceRunOutcome, GraceRunParams};
-use bpmute::actions::{GraceNoticeSpec, GracePhase};
+use bpmute::actions::fake::{FakeActionExecutor, FakeNotifier};
+use bpmute::actions::grace::{
+    GraceControlCmd, GraceCoordinator, GraceRunOutcome, GraceRunParams, GraceRunReport,
+};
+use bpmute::actions::{GraceNoticeSpec, GracePhase, SinkVolume};
 use bpmute::config::{ActionsConfig, GraceUrgency, PowerAction};
 use bpmute::daemon::{DaemonClock, VirtualClock};
 use bpmute::idle::fake::FakeIdleProbe;
@@ -25,6 +27,7 @@ async fn test_grace_period_countdown_ticks_and_notification_cadence() {
     let (_sub_id, queue) = broker.subscribe();
 
     let coordinator = GraceCoordinator::new(
+        Arc::new(FakeActionExecutor::new()),
         Arc::clone(&notifier) as Arc<dyn bpmute::actions::traits::Notifier>,
         Arc::new(FakeIdleProbe::default()),
         Arc::clone(&clock) as Arc<dyn DaemonClock>,
@@ -47,7 +50,7 @@ async fn test_grace_period_countdown_ticks_and_notification_cadence() {
         dry_run: false,
     };
 
-    let outcome = coordinator.run(params, ctrl_rx).await;
+    let outcome = coordinator.run(params, ctrl_rx).await.outcome;
 
     assert!(matches!(
         outcome,
@@ -99,6 +102,7 @@ async fn test_grace_period_cancel_from_notification() {
     let broker = Arc::new(EventBroker::default());
 
     let coordinator = GraceCoordinator::new(
+        Arc::new(FakeActionExecutor::new()),
         Arc::clone(&notifier) as Arc<dyn bpmute::actions::traits::Notifier>,
         Arc::new(FakeIdleProbe::default()),
         Arc::clone(&clock) as Arc<dyn DaemonClock>,
@@ -128,7 +132,7 @@ async fn test_grace_period_cancel_from_notification() {
         n_clone.emit_action(1, "cancel");
     });
 
-    let outcome = coordinator.run(params, ctrl_rx).await;
+    let outcome = coordinator.run(params, ctrl_rx).await.outcome;
 
     assert!(matches!(
         outcome,
@@ -152,6 +156,7 @@ async fn test_grace_period_snooze_from_command() {
     let broker = Arc::new(EventBroker::default());
 
     let coordinator = GraceCoordinator::new(
+        Arc::new(FakeActionExecutor::new()),
         Arc::clone(&notifier) as Arc<dyn bpmute::actions::traits::Notifier>,
         Arc::new(FakeIdleProbe::default()),
         Arc::clone(&clock) as Arc<dyn DaemonClock>,
@@ -182,7 +187,7 @@ async fn test_grace_period_snooze_from_command() {
             .await;
     });
 
-    let outcome = coordinator.run(params, ctrl_rx).await;
+    let outcome = coordinator.run(params, ctrl_rx).await.outcome;
 
     assert!(matches!(
         outcome,
@@ -202,6 +207,7 @@ async fn test_grace_period_swipe_dismiss_is_non_cancelling() {
     let broker = Arc::new(EventBroker::default());
 
     let coordinator = GraceCoordinator::new(
+        Arc::new(FakeActionExecutor::new()),
         Arc::clone(&notifier) as Arc<dyn bpmute::actions::traits::Notifier>,
         Arc::new(FakeIdleProbe::default()),
         Arc::clone(&clock) as Arc<dyn DaemonClock>,
@@ -231,7 +237,7 @@ async fn test_grace_period_swipe_dismiss_is_non_cancelling() {
         n_clone.emit_closed(1, 2);
     });
 
-    let outcome = coordinator.run(params, ctrl_rx).await;
+    let outcome = coordinator.run(params, ctrl_rx).await.outcome;
 
     // Countdown continued to expiration!
     assert!(matches!(
@@ -252,6 +258,7 @@ async fn test_grace_period_asymmetric_signal_lost() {
     let broker = Arc::new(EventBroker::default());
 
     let coordinator = GraceCoordinator::new(
+        Arc::new(FakeActionExecutor::new()),
         Arc::clone(&notifier) as Arc<dyn bpmute::actions::traits::Notifier>,
         Arc::new(FakeIdleProbe::default()),
         Arc::clone(&clock) as Arc<dyn DaemonClock>,
@@ -279,7 +286,7 @@ async fn test_grace_period_asymmetric_signal_lost() {
         let _ = ctrl_tx.send(GraceControlCmd::SignalLost).await;
     });
 
-    let outcome = coordinator.run(params, ctrl_rx).await;
+    let outcome = coordinator.run(params, ctrl_rx).await.outcome;
 
     assert!(matches!(outcome, GraceRunOutcome::AsymmetricSignalLost));
 
@@ -298,6 +305,7 @@ async fn test_grace_period_arousal_abort_no_penalty() {
     let broker = Arc::new(EventBroker::default());
 
     let coordinator = GraceCoordinator::new(
+        Arc::new(FakeActionExecutor::new()),
         Arc::clone(&notifier) as Arc<dyn bpmute::actions::traits::Notifier>,
         Arc::new(FakeIdleProbe::default()),
         Arc::clone(&clock) as Arc<dyn DaemonClock>,
@@ -325,7 +333,7 @@ async fn test_grace_period_arousal_abort_no_penalty() {
         let _ = ctrl_tx.send(GraceControlCmd::ArousalAbort).await;
     });
 
-    let outcome = coordinator.run(params, ctrl_rx).await;
+    let outcome = coordinator.run(params, ctrl_rx).await.outcome;
 
     assert!(matches!(
         outcome,
@@ -373,7 +381,7 @@ async fn test_grace_period_early_exit_emits_zero_tick_and_respects_user_dismiss(
         i_clone.trigger_activity();
     });
 
-    let outcome = coordinator.run(params, ctrl_rx).await;
+    let outcome = coordinator.run(params, ctrl_rx).await.outcome;
     assert!(matches!(
         outcome,
         GraceRunOutcome::Completed(GraceOutcome {
@@ -644,7 +652,7 @@ where
         Arc::clone(&idle_probe),
         ctrl_tx,
     ));
-    let outcome = coordinator.run(params, ctrl_rx).await;
+    let outcome = coordinator.run(params, ctrl_rx).await.outcome;
     let elapsed = start.elapsed();
 
     let mut ticks = Vec::new();
@@ -712,11 +720,12 @@ fn make_coordinator(
     clock: &Arc<VirtualClock>,
     broker: &Arc<EventBroker>,
 ) -> GraceCoordinator {
-    GraceCoordinator::new(
-        Arc::clone(notifier) as Arc<dyn bpmute::actions::traits::Notifier>,
-        Arc::clone(idle_probe) as Arc<dyn bpmute::idle::IdleProbe>,
-        Arc::clone(clock) as Arc<dyn DaemonClock>,
-        Arc::clone(broker),
+    make_fade_coordinator(
+        &Arc::new(FakeActionExecutor::new()),
+        notifier,
+        idle_probe,
+        clock,
+        broker,
     )
 }
 
@@ -965,6 +974,404 @@ async fn test_grace_period_urgency_resolution_across_all_modes_and_activity_hold
         assert!(
             notices.iter().any(|e| e.contains("phase=activity_hold")),
             "expected ActivityHold notice for ({grace_urgency}, {power_action}); got: {notices:?}"
+        );
+    }
+}
+
+fn make_fade_coordinator(
+    executor: &Arc<FakeActionExecutor>,
+    notifier: &Arc<FakeNotifier>,
+    idle_probe: &Arc<FakeIdleProbe>,
+    clock: &Arc<VirtualClock>,
+    broker: &Arc<EventBroker>,
+) -> GraceCoordinator {
+    GraceCoordinator::new(
+        Arc::clone(executor) as Arc<dyn bpmute::actions::traits::ActionExecutor>,
+        Arc::clone(notifier) as Arc<dyn bpmute::actions::traits::Notifier>,
+        Arc::clone(idle_probe) as Arc<dyn bpmute::idle::IdleProbe>,
+        Arc::clone(clock) as Arc<dyn DaemonClock>,
+        Arc::clone(broker),
+    )
+}
+
+#[tokio::test(start_paused = true)]
+async fn test_grace_audio_fade_activation_gates_and_low_or_muted_skips() {
+    let cases = [
+        (
+            "disabled",
+            false,
+            true,
+            false,
+            vec![],
+            Some(SinkVolume {
+                level: 0.80,
+                muted: false,
+            }),
+        ),
+        (
+            "pause_media_false",
+            true,
+            false,
+            false,
+            vec![],
+            Some(SinkVolume {
+                level: 0.80,
+                muted: false,
+            }),
+        ),
+        (
+            "dry_run",
+            true,
+            true,
+            true,
+            vec![],
+            Some(SinkVolume {
+                level: 0.80,
+                muted: false,
+            }),
+        ),
+        (
+            "ignored_player_only",
+            true,
+            true,
+            false,
+            vec!["vlc".to_string()],
+            Some(SinkVolume {
+                level: 0.80,
+                muted: false,
+            }),
+        ),
+        (
+            "already_muted",
+            true,
+            true,
+            false,
+            vec![],
+            Some(SinkVolume {
+                level: 0.80,
+                muted: true,
+            }),
+        ),
+        (
+            "at_or_below_5_pct",
+            true,
+            true,
+            false,
+            vec![],
+            Some(SinkVolume {
+                level: 0.05,
+                muted: false,
+            }),
+        ),
+    ];
+
+    for (label, grace_fade_audio, pause_media, dry_run, ignore_players, initial_vol) in cases {
+        let clock = Arc::new(VirtualClock::starting_at(
+            DateTime::from_timestamp_millis(1_700_000_000_000).unwrap(),
+        ));
+        let executor = Arc::new(FakeActionExecutor::new());
+        executor.set_playing_players(&["org.mpris.MediaPlayer2.vlc"]);
+        executor.set_sink_volume(initial_vol);
+        let notifier = Arc::new(FakeNotifier::new());
+        let idle_probe = Arc::new(FakeIdleProbe::default());
+        let broker = Arc::new(EventBroker::default());
+        let coordinator = make_fade_coordinator(&executor, &notifier, &idle_probe, &clock, &broker);
+
+        let (_ctrl_tx, ctrl_rx) = mpsc::channel(8);
+        let params = GraceRunParams {
+            session_id: format!("s-{label}"),
+            wearable_id: "w1".to_string(),
+            config: ActionsConfig {
+                pause_media,
+                ignore_players,
+                grace_period_sec: Some(10),
+                grace_fade_audio,
+                ..ActionsConfig::default()
+            },
+            grace_urgency: GraceUrgency::Auto,
+            dry_run,
+        };
+
+        let GraceRunReport {
+            outcome,
+            restore_sink_volume,
+        } = coordinator.run(params, ctrl_rx).await;
+        assert!(
+            matches!(
+                outcome,
+                GraceRunOutcome::Completed(GraceOutcome {
+                    outcome: GraceResult::Expired,
+                    ..
+                })
+            ),
+            "case {label} should expire"
+        );
+        assert_eq!(
+            restore_sink_volume, None,
+            "case {label} must not schedule restore"
+        );
+        assert!(
+            executor.events().is_empty(),
+            "case {label} must emit zero sink volume writes; got {:?}",
+            executor.events()
+        );
+        assert_eq!(
+            executor.sink_volume(),
+            initial_vol,
+            "case {label} must leave sink untouched"
+        );
+    }
+}
+
+#[tokio::test(start_paused = true)]
+async fn test_grace_audio_fade_linear_ramp_capped_at_60s_and_returns_restore_on_expiry() {
+    let clock = Arc::new(VirtualClock::starting_at(
+        DateTime::from_timestamp_millis(1_700_000_000_000).unwrap(),
+    ));
+    let executor = Arc::new(FakeActionExecutor::new());
+    executor.set_playing_players(&["org.mpris.MediaPlayer2.vlc"]);
+    executor.set_sink_volume(Some(SinkVolume {
+        level: 0.80,
+        muted: false,
+    }));
+    let notifier = Arc::new(FakeNotifier::new());
+    let idle_probe = Arc::new(FakeIdleProbe::default());
+    let broker = Arc::new(EventBroker::default());
+    let coordinator = make_fade_coordinator(&executor, &notifier, &idle_probe, &clock, &broker);
+
+    let (_ctrl_tx, ctrl_rx) = mpsc::channel(8);
+    let params = GraceRunParams {
+        session_id: "s-ramp-90".to_string(),
+        wearable_id: "w1".to_string(),
+        config: ActionsConfig {
+            pause_media: true,
+            grace_period_sec: Some(90),
+            grace_fade_audio: true,
+            ..ActionsConfig::default()
+        },
+        grace_urgency: GraceUrgency::Auto,
+        dry_run: false,
+    };
+
+    // During the first 30s (remaining 90..=61), no fade writes should occur yet.
+    let exec_watch = Arc::clone(&executor);
+    tokio::spawn(async move {
+        tokio::time::sleep(Duration::from_secs(29)).await;
+        assert!(
+            exec_watch.events().is_empty(),
+            "fade must not begin before final 60s; got {:?}",
+            exec_watch.events()
+        );
+    });
+
+    let report = coordinator.run(params, ctrl_rx).await;
+    assert!(matches!(
+        report.outcome,
+        GraceRunOutcome::Completed(GraceOutcome {
+            outcome: GraceResult::Expired,
+            ..
+        })
+    ));
+    assert_eq!(report.restore_sink_volume, Some(0.80));
+
+    // Exactly 60 attenuation writes (remaining 59 down to 0) across the final 60s.
+    let events = executor.events();
+    assert_eq!(
+        events.len(),
+        60,
+        "expected 60 fade steps; got {}",
+        events.len()
+    );
+    // First step at remaining=59 -> 0.80 * 59 / 60 = 0.787
+    assert_eq!(
+        events[0],
+        format!("set_sink_volume:{:.3}", 0.80 * 59.0 / 60.0)
+    );
+    // Midpoint at remaining=30 -> 0.80 * 30 / 60 = 0.400
+    assert_eq!(events[29], "set_sink_volume:0.400");
+    // Final step at remaining=0 -> 0.000
+    assert_eq!(events[59], "set_sink_volume:0.000");
+    assert_eq!(
+        executor.sink_volume(),
+        Some(SinkVolume {
+            level: 0.0,
+            muted: false
+        })
+    );
+}
+
+#[tokio::test(start_paused = true)]
+async fn test_grace_audio_fade_restores_immediately_on_hold_and_all_aborts() {
+    enum Interrupt {
+        ActivityHold,
+        Cmd(GraceControlCmd),
+        Notif(&'static str),
+        ChannelClose,
+    }
+
+    let cases = [
+        ("activity_hold", Interrupt::ActivityHold),
+        ("cmd_cancel", Interrupt::Cmd(GraceControlCmd::Cancel)),
+        (
+            "cmd_snooze",
+            Interrupt::Cmd(GraceControlCmd::Snooze { duration_sec: None }),
+        ),
+        ("cmd_arousal", Interrupt::Cmd(GraceControlCmd::ArousalAbort)),
+        (
+            "cmd_signal_lost",
+            Interrupt::Cmd(GraceControlCmd::SignalLost),
+        ),
+        (
+            "cmd_prepare_for_sleep",
+            Interrupt::Cmd(GraceControlCmd::PrepareForSleep),
+        ),
+        ("notif_cancel", Interrupt::Notif("cancel")),
+        ("notif_snooze", Interrupt::Notif("snooze")),
+        ("channel_close", Interrupt::ChannelClose),
+    ];
+
+    for (label, interrupt) in cases {
+        let clock = Arc::new(VirtualClock::starting_at(
+            DateTime::from_timestamp_millis(1_700_000_000_000).unwrap(),
+        ));
+        let executor = Arc::new(FakeActionExecutor::new());
+        executor.set_playing_players(&["org.mpris.MediaPlayer2.vlc"]);
+        executor.set_sink_volume(Some(SinkVolume {
+            level: 0.60,
+            muted: false,
+        }));
+        let notifier = Arc::new(FakeNotifier::new());
+        let idle_probe = Arc::new(FakeIdleProbe::default());
+        let broker = Arc::new(EventBroker::default());
+        let coordinator = make_fade_coordinator(&executor, &notifier, &idle_probe, &clock, &broker);
+
+        let (ctrl_tx, ctrl_rx) = mpsc::channel(8);
+        let params = GraceRunParams {
+            session_id: format!("s-{label}"),
+            wearable_id: "w1".to_string(),
+            config: ActionsConfig {
+                pause_media: true,
+                grace_period_sec: Some(20),
+                grace_fade_audio: true,
+                ..ActionsConfig::default()
+            },
+            grace_urgency: GraceUrgency::Auto,
+            dry_run: false,
+        };
+
+        let i_clone = Arc::clone(&idle_probe);
+        let n_clone = Arc::clone(&notifier);
+        let e_clone = Arc::clone(&executor);
+        tokio::spawn(async move {
+            tokio::time::sleep(Duration::from_secs(3)).await;
+            match interrupt {
+                Interrupt::ActivityHold => {
+                    i_clone.trigger_activity();
+                    // Immediately after entering Activity Hold, original volume must already be restored.
+                    tokio::task::yield_now().await;
+                    assert_eq!(
+                        e_clone.sink_volume(),
+                        Some(SinkVolume {
+                            level: 0.60,
+                            muted: false
+                        }),
+                        "Activity Hold must restore original volume immediately"
+                    );
+                }
+                Interrupt::Cmd(cmd) => {
+                    let _ = ctrl_tx.send(cmd).await;
+                }
+                Interrupt::Notif(action) => {
+                    n_clone.emit_action(1, action);
+                }
+                Interrupt::ChannelClose => {
+                    drop(ctrl_tx);
+                }
+            }
+        });
+
+        let report = coordinator.run(params, ctrl_rx).await;
+        assert_eq!(
+            report.restore_sink_volume, None,
+            "case {label} already restored immediately"
+        );
+        assert_eq!(
+            executor.sink_volume(),
+            Some(SinkVolume {
+                level: 0.60,
+                muted: false
+            }),
+            "case {label} must restore original 0.60 volume"
+        );
+    }
+}
+
+#[tokio::test(start_paused = true)]
+async fn test_grace_audio_fade_stops_on_manual_user_override_without_restoring() {
+    for cancel_after in [false, true] {
+        let clock = Arc::new(VirtualClock::starting_at(
+            DateTime::from_timestamp_millis(1_700_000_000_000).unwrap(),
+        ));
+        let executor = Arc::new(FakeActionExecutor::new());
+        executor.set_playing_players(&["org.mpris.MediaPlayer2.vlc"]);
+        executor.set_sink_volume(Some(SinkVolume {
+            level: 0.80,
+            muted: false,
+        }));
+        let notifier = Arc::new(FakeNotifier::new());
+        let idle_probe = Arc::new(FakeIdleProbe::default());
+        let broker = Arc::new(EventBroker::default());
+        let coordinator = make_fade_coordinator(&executor, &notifier, &idle_probe, &clock, &broker);
+
+        let (ctrl_tx, ctrl_rx) = mpsc::channel(8);
+        let params = GraceRunParams {
+            session_id: format!("s-override-{cancel_after}"),
+            wearable_id: "w1".to_string(),
+            config: ActionsConfig {
+                pause_media: true,
+                grace_period_sec: Some(10),
+                grace_fade_audio: true,
+                ..ActionsConfig::default()
+            },
+            grace_urgency: GraceUrgency::Auto,
+            dry_run: false,
+        };
+
+        let e_clone = Arc::clone(&executor);
+        tokio::spawn(async move {
+            // After 2 ticks (volume at 0.64), user manually raises volume to 0.90.
+            tokio::time::sleep(Duration::from_millis(2500)).await;
+            e_clone.set_sink_volume(Some(SinkVolume {
+                level: 0.90,
+                muted: false,
+            }));
+            if cancel_after {
+                tokio::time::sleep(Duration::from_secs(2)).await;
+                let _ = ctrl_tx.send(GraceControlCmd::Cancel).await;
+            } else {
+                // Keep ctrl_tx alive until countdown expires
+                tokio::time::sleep(Duration::from_secs(10)).await;
+                drop(ctrl_tx);
+            }
+        });
+
+        let report = coordinator.run(params, ctrl_rx).await;
+        assert_eq!(report.restore_sink_volume, None);
+        // Only the 2 initial ticks (0.720, 0.640) should have been written before override detection stopped fade.
+        assert_eq!(
+            executor.events(),
+            vec![
+                "set_sink_volume:0.720".to_string(),
+                "set_sink_volume:0.640".to_string(),
+            ]
+        );
+        assert_eq!(
+            executor.sink_volume(),
+            Some(SinkVolume {
+                level: 0.90,
+                muted: false
+            }),
+            "user's manual 0.90 volume must never be overwritten"
         );
     }
 }

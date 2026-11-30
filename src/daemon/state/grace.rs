@@ -353,9 +353,9 @@ impl DaemonCore {
 
         let core = Arc::clone(self);
         tokio::spawn(async move {
-            let outcome = core.coordinator.run(params, rx).await;
+            let report = core.coordinator.run(params, rx).await;
             core.clear_active_grace_for(&tx_owner);
-            if let GraceRunOutcome::Completed(gr) = outcome
+            if let GraceRunOutcome::Completed(gr) = report.outcome
                 && gr.outcome == GraceResult::Expired
             {
                 let ctx = PipelineContext {
@@ -363,6 +363,7 @@ impl DaemonCore {
                     wearable_id: "test-trigger-wearable".to_string(),
                     event: "dry_run".to_string(),
                     dry_run: true,
+                    restore_sink_volume: None,
                 };
                 let cfg = core
                     .inner
@@ -549,9 +550,9 @@ impl DaemonCore {
 
         let core = Arc::clone(self);
         tokio::spawn(async move {
-            let outcome = core.coordinator.run(params, rx).await;
+            let report = core.coordinator.run(params, rx).await;
             core.clear_active_grace_for(&tx_owner);
-            match outcome {
+            match report.outcome {
                 GraceRunOutcome::Completed(gr) => {
                     if gr.outcome == GraceResult::Expired {
                         core.set_detector_phase(
@@ -591,6 +592,7 @@ impl DaemonCore {
                             wearable_id: wearable_id.clone(),
                             event: "sleep_trigger".to_string(),
                             dry_run: core.is_dry_run(),
+                            restore_sink_volume: report.restore_sink_volume,
                         };
                         let res = match core.pipeline.execute(&ctx, &eff_actions).await {
                             Ok(res) => res,
@@ -698,6 +700,7 @@ impl DaemonCore {
                         wearable_id,
                         event: "sleep_trigger".to_string(),
                         dry_run: core.is_dry_run(),
+                        restore_sink_volume: None,
                     };
                     let mut non_disruptive = cfg.actions.clone();
                     non_disruptive.custom_command.clear();

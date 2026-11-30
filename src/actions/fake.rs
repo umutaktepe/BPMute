@@ -7,7 +7,7 @@ use crate::config::PowerAction;
 
 use super::traits::{
     ActionError, ActionExecutor, BoxFuture, CommandOutput, GraceNoticeSpec, GracePhase,
-    NotificationEvent, Notifier, PowerActionResult, is_player_ignored,
+    NotificationEvent, Notifier, PowerActionResult, SinkVolume, is_player_ignored,
 };
 
 struct FakeActionExecutorInner {
@@ -19,6 +19,7 @@ struct FakeActionExecutorInner {
     lock_screen_error: Option<String>,
     resume_tx: broadcast::Sender<()>,
     power_action_tx: Option<mpsc::UnboundedSender<PowerAction>>,
+    sink_volume: Option<SinkVolume>,
 }
 
 #[derive(Clone)]
@@ -39,6 +40,7 @@ impl Default for FakeActionExecutor {
                 lock_screen_error: None,
                 resume_tx: tx,
                 power_action_tx: None,
+                sink_volume: None,
             })),
         }
     }
@@ -94,6 +96,16 @@ impl FakeActionExecutor {
     pub fn clear_events(&self) {
         let mut guard = self.inner.lock().expect("mutex poisoned");
         guard.events.clear();
+    }
+
+    pub fn set_sink_volume(&self, vol: Option<SinkVolume>) {
+        let mut guard = self.inner.lock().expect("mutex poisoned");
+        guard.sink_volume = vol;
+    }
+
+    pub fn sink_volume(&self) -> Option<SinkVolume> {
+        let guard = self.inner.lock().expect("mutex poisoned");
+        guard.sink_volume
     }
 }
 
@@ -212,6 +224,27 @@ impl ActionExecutor for FakeActionExecutor {
                 biased;
                 res = rx.recv() => matches!(res, Ok(()) | Err(broadcast::error::RecvError::Lagged(_))),
                 _ = tokio::time::sleep(Duration::from_secs(900)) => false,
+            }
+        })
+    }
+
+    fn get_default_sink_volume(&self) -> BoxFuture<'_, Option<SinkVolume>> {
+        Box::pin(async move {
+            let guard = self.inner.lock().expect("mutex poisoned");
+            guard.sink_volume
+        })
+    }
+
+    fn set_default_sink_volume(&self, level: f64) -> BoxFuture<'_, bool> {
+        Box::pin(async move {
+            let mut guard = self.inner.lock().expect("mutex poisoned");
+            if let Some(ref mut vol) = guard.sink_volume {
+                let clamped = level.max(0.0);
+                vol.level = clamped;
+                guard.events.push(format!("set_sink_volume:{clamped:.3}"));
+                true
+            } else {
+                false
             }
         })
     }

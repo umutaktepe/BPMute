@@ -1,3 +1,4 @@
+use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
 use tokio::sync::mpsc;
@@ -5,9 +6,12 @@ use zbus::proxy;
 use zbus::zvariant::{OwnedFd, Value};
 
 use crate::config::PowerAction;
+use crate::paths::{EnvSource, ProcessEnv};
 
+use super::audio::{AudioBackend, read_default_sink_volume, write_default_sink_volume};
 use super::traits::{
-    ActionError, ActionExecutor, BoxFuture, CommandOutput, PowerActionResult, is_player_ignored,
+    ActionError, ActionExecutor, BoxFuture, CommandOutput, PowerActionResult, SinkVolume,
+    is_player_ignored,
 };
 
 #[proxy(
@@ -59,6 +63,7 @@ trait LogindSession {
 }
 
 const DEFAULT_MPRIS_WATCH_TIMEOUT: Duration = Duration::from_secs(900);
+const DEFAULT_AUDIO_CMD_TIMEOUT: Duration = Duration::from_secs(2);
 const MPRIS_OBJECT_PATH: &str = "/org/mpris/MediaPlayer2";
 const MPRIS_PLAYER_INTERFACE: &str = "org.mpris.MediaPlayer2.Player";
 const MPRIS_STATUS_PLAYING: &str = "Playing";
@@ -66,10 +71,38 @@ const MPRIS_STATUS_PAUSED: &str = "Paused";
 const MPRIS_STATUS_STOPPED: &str = "Stopped";
 
 /// Production system action executor communicating over session and system D-Bus.
-#[derive(Debug, Clone)]
 pub struct SystemActionExecutor {
     session_bus_address: Option<String>,
     mpris_watch_timeout: Duration,
+    env: Arc<dyn EnvSource>,
+    audio_timeout: Duration,
+    preferred_audio_backend: Mutex<Option<AudioBackend>>,
+}
+
+impl std::fmt::Debug for SystemActionExecutor {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("SystemActionExecutor")
+            .field("session_bus_address", &self.session_bus_address)
+            .field("mpris_watch_timeout", &self.mpris_watch_timeout)
+            .field("audio_timeout", &self.audio_timeout)
+            .finish()
+    }
+}
+
+impl Clone for SystemActionExecutor {
+    fn clone(&self) -> Self {
+        let cached = *self
+            .preferred_audio_backend
+            .lock()
+            .expect("audio backend mutex poisoned");
+        Self {
+            session_bus_address: self.session_bus_address.clone(),
+            mpris_watch_timeout: self.mpris_watch_timeout,
+            env: Arc::clone(&self.env),
+            audio_timeout: self.audio_timeout,
+            preferred_audio_backend: Mutex::new(cached),
+        }
+    }
 }
 
 impl Default for SystemActionExecutor {
@@ -77,6 +110,9 @@ impl Default for SystemActionExecutor {
         Self {
             session_bus_address: None,
             mpris_watch_timeout: DEFAULT_MPRIS_WATCH_TIMEOUT,
+            env: Arc::new(ProcessEnv),
+            audio_timeout: DEFAULT_AUDIO_CMD_TIMEOUT,
+            preferred_audio_backend: Mutex::new(None),
         }
     }
 }
@@ -98,6 +134,18 @@ impl SystemActionExecutor {
     /// Overrides the MPRIS `Rapid Wake Window` watch timeout (defaults to 900 s).
     pub fn with_mpris_watch_timeout(mut self, timeout: Duration) -> Self {
         self.mpris_watch_timeout = timeout;
+        self
+    }
+
+    /// Attaches an injected [`EnvSource`] for resolving audio sink CLI tools (`wpctl`/`pactl`).
+    pub fn with_env(mut self, env: Arc<dyn EnvSource>) -> Self {
+        self.env = env;
+        self
+    }
+
+    /// Overrides the bounded timeout for audio sink volume commands (`wpctl`/`pactl`).
+    pub fn with_audio_timeout(mut self, timeout: Duration) -> Self {
+        self.audio_timeout = timeout;
         self
     }
 
@@ -585,6 +633,29 @@ impl ActionExecutor for SystemActionExecutor {
             }
 
             resumed
+        })
+    }
+
+    fn get_default_sink_volume(&self) -> BoxFuture<'_, Option<SinkVolume>> {
+        Box::pin(async move {
+            read_default_sink_volume(
+                self.env.as_ref(),
+                self.audio_timeout,
+                &self.preferred_audio_backend,
+            )
+            .await
+        })
+    }
+
+    fn set_default_sink_volume(&self, level: f64) -> BoxFuture<'_, bool> {
+        Box::pin(async move {
+            write_default_sink_volume(
+                level,
+                self.env.as_ref(),
+                self.audio_timeout,
+                &self.preferred_audio_backend,
+            )
+            .await
         })
     }
 }

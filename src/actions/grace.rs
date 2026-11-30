@@ -10,10 +10,18 @@ use crate::ipc::protocol::GraceTickEvent;
 use crate::ipc::pubsub::EventBroker;
 use crate::sleep_engine::{GraceOutcome, GraceResult};
 
-use super::traits::{GraceNoticeSpec, GracePhase, NotificationEvent, Notifier, Urgency};
+use super::traits::{
+    ActionExecutor, GraceNoticeSpec, GracePhase, NotificationEvent, Notifier, Urgency,
+};
 
 /// Fixed non-resetting duration of the `Activity Hold` phase once desktop activity is detected.
 const ACTIVITY_HOLD_SEC: u32 = 10;
+/// Maximum duration (in seconds) of `Grace Audio Fade` across the end of `Grace Period` (ADR-0017).
+const GRACE_FADE_MAX_SEC: u32 = 60;
+/// Minimum normalized sink volume required to activate `Grace Audio Fade` (`<= 5%` skips silently).
+const GRACE_FADE_MIN_LEVEL: f64 = 0.05;
+/// Tolerance for quantization/rounding differences when detecting manual sink volume changes.
+const MANUAL_OVERRIDE_TOLERANCE: f64 = 0.03;
 
 /// Control messages delivered to [`GraceCoordinator`] while a Grace Period is active.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -55,8 +63,157 @@ pub enum GraceRunOutcome {
     AsymmetricSignalLost,
 }
 
+/// Complete report returned by [`GraceCoordinator::run`].
+#[derive(Debug, Clone, PartialEq)]
+pub struct GraceRunReport {
+    pub outcome: GraceRunOutcome,
+    /// Original sink volume level to restore immediately after `Pause()` completes
+    /// when `Grace Audio Fade` ran to expiration without a manual user override.
+    pub restore_sink_volume: Option<f64>,
+}
+
+enum GraceFadeState {
+    Pending,
+    Active {
+        initial_level: f64,
+        last_written: f64,
+        span_sec: u32,
+    },
+    Inactive,
+}
+
+impl GraceFadeState {
+    fn from_params(params: &GraceRunParams) -> Self {
+        let is_dry_run = params.dry_run || params.config.dry_run;
+        if params.config.grace_fade_audio && params.config.pause_media && !is_dry_run {
+            Self::Pending
+        } else {
+            Self::Inactive
+        }
+    }
+
+    async fn maybe_start(
+        &mut self,
+        remaining_sec: u32,
+        executor: &dyn ActionExecutor,
+        ignore_players: &[String],
+    ) {
+        if !matches!(self, Self::Pending)
+            || remaining_sec == 0
+            || remaining_sec > GRACE_FADE_MAX_SEC
+        {
+            return;
+        }
+        let has_playing = executor
+            .has_playing_players(ignore_players)
+            .await
+            .unwrap_or(false);
+        if !has_playing {
+            *self = Self::Inactive;
+            return;
+        }
+        let Some(vol) = executor.get_default_sink_volume().await else {
+            *self = Self::Inactive;
+            return;
+        };
+        if vol.muted || !vol.level.is_finite() || vol.level <= GRACE_FADE_MIN_LEVEL {
+            *self = Self::Inactive;
+            return;
+        }
+        *self = Self::Active {
+            initial_level: vol.level,
+            last_written: vol.level,
+            span_sec: remaining_sec,
+        };
+    }
+
+    async fn step_tick(
+        &mut self,
+        remaining_sec: u32,
+        executor: &dyn ActionExecutor,
+        ignore_players: &[String],
+    ) {
+        match *self {
+            Self::Inactive => {}
+            Self::Pending => {
+                self.maybe_start(remaining_sec, executor, ignore_players)
+                    .await;
+            }
+            Self::Active {
+                initial_level,
+                last_written,
+                span_sec,
+            } => {
+                if self.check_manual_override(executor, last_written).await {
+                    *self = Self::Inactive;
+                    return;
+                }
+                let ratio = f64::from(remaining_sec) / f64::from(span_sec.max(1));
+                let next_level = (initial_level * ratio).max(0.0);
+                if executor.set_default_sink_volume(next_level).await {
+                    *self = Self::Active {
+                        initial_level,
+                        last_written: next_level,
+                        span_sec,
+                    };
+                } else {
+                    *self = Self::Inactive;
+                }
+            }
+        }
+    }
+
+    async fn restore_now(&mut self, executor: &dyn ActionExecutor) {
+        let Self::Active {
+            initial_level,
+            last_written,
+            ..
+        } = *self
+        else {
+            *self = Self::Inactive;
+            return;
+        };
+        *self = Self::Inactive;
+        if self.check_manual_override(executor, last_written).await {
+            return;
+        }
+        let _ = executor.set_default_sink_volume(initial_level).await;
+    }
+
+    fn take_restore_on_expiry(&mut self) -> Option<f64> {
+        let state = std::mem::replace(self, Self::Inactive);
+        match state {
+            Self::Active { initial_level, .. } => Some(initial_level),
+            Self::Pending | Self::Inactive => None,
+        }
+    }
+
+    async fn check_manual_override(
+        &self,
+        executor: &dyn ActionExecutor,
+        last_written: f64,
+    ) -> bool {
+        let Some(cur) = executor.get_default_sink_volume().await else {
+            return true;
+        };
+        let overridden = cur.muted
+            || !cur.level.is_finite()
+            || (cur.level - last_written).abs() > MANUAL_OVERRIDE_TOLERANCE;
+        if overridden {
+            tracing::info!(
+                expected = last_written,
+                actual = cur.level,
+                muted = cur.muted,
+                "manual sink volume change detected during Grace Audio Fade; stopping fade"
+            );
+        }
+        overridden
+    }
+}
+
 /// Manages the cancellable Grace Period countdown, notification updates, and cancellation hooks.
 pub struct GraceCoordinator {
+    action_executor: Arc<dyn ActionExecutor>,
     notifier: Arc<dyn Notifier>,
     idle_probe: Arc<dyn IdleProbe>,
     clock: Arc<dyn DaemonClock>,
@@ -64,14 +221,16 @@ pub struct GraceCoordinator {
 }
 
 impl GraceCoordinator {
-    /// Creates a new coordinator with injected notification, clock, and event broker boundaries.
+    /// Creates a new coordinator with injected action executor, notification, clock, and event broker boundaries.
     pub fn new(
+        action_executor: Arc<dyn ActionExecutor>,
         notifier: Arc<dyn Notifier>,
         idle_probe: Arc<dyn IdleProbe>,
         clock: Arc<dyn DaemonClock>,
         broker: Arc<EventBroker>,
     ) -> Self {
         Self {
+            action_executor,
             notifier,
             idle_probe,
             clock,
@@ -90,7 +249,7 @@ impl GraceCoordinator {
         &self,
         params: GraceRunParams,
         mut ctrl_rx: mpsc::Receiver<GraceControlCmd>,
-    ) -> GraceRunOutcome {
+    ) -> GraceRunReport {
         let total_sec = params.config.effective_grace_period_sec();
         let mut remaining_sec = total_sec;
         let mut phase = GracePhase::Countdown;
@@ -119,6 +278,14 @@ impl GraceCoordinator {
             .await
             .ok();
 
+        let mut fade = GraceFadeState::from_params(&params);
+        fade.maybe_start(
+            remaining_sec,
+            self.action_executor.as_ref(),
+            &params.config.ignore_players,
+        )
+        .await;
+
         // Publish initial tick at start
         self.publish_tick(&params, remaining_sec, total_sec, phase);
         let mut tick_deadline = tokio::time::Instant::now() + Duration::from_secs(1);
@@ -128,46 +295,43 @@ impl GraceCoordinator {
                 biased;
 
                 cmd_opt = ctrl_rx.recv() => {
-                    let Some(cmd) = cmd_opt else {
-                        let now_ms = self.clock.now_utc().timestamp_millis();
-                        self.close_notice_if_active(active_notice_id).await;
-                        self.publish_tick(&params, 0, total_sec, phase);
-                        return GraceRunOutcome::Completed(GraceOutcome {
-                            ts_ms: now_ms,
-                            outcome: GraceResult::AbortedNoPenalty,
-                        });
-                    };
-                    let now_ms = self.clock.now_utc().timestamp_millis();
-                    self.close_notice_if_active(active_notice_id).await;
-                    self.publish_tick(&params, 0, total_sec, phase);
-                    match cmd {
-                        GraceControlCmd::Cancel => {
-                            return GraceRunOutcome::Completed(GraceOutcome {
-                                ts_ms: now_ms,
-                                outcome: GraceResult::Cancelled,
-                            });
-                        }
-                        GraceControlCmd::Snooze { duration_sec } => {
-                            let dur = duration_sec.unwrap_or(params.config.snooze_duration_min * 60);
-                            return GraceRunOutcome::Completed(GraceOutcome {
-                                ts_ms: now_ms,
-                                outcome: GraceResult::Snoozed { duration_sec: dur },
-                            });
-                        }
-                        GraceControlCmd::ArousalAbort | GraceControlCmd::PrepareForSleep => {
-                            return GraceRunOutcome::Completed(GraceOutcome {
+                    let outcome = match cmd_opt {
+                        None | Some(GraceControlCmd::ArousalAbort | GraceControlCmd::PrepareForSleep) => {
+                            let now_ms = self.clock.now_utc().timestamp_millis();
+                            GraceRunOutcome::Completed(GraceOutcome {
                                 ts_ms: now_ms,
                                 outcome: GraceResult::AbortedNoPenalty,
-                            });
+                            })
                         }
-                        GraceControlCmd::SignalLost => {
-                            let _ = self.notifier.show_info(
-                                "Signal Lost",
-                                "Wearable signal lost during Grace Period. Skipping disruptive actions.",
-                            ).await;
-                            return GraceRunOutcome::AsymmetricSignalLost;
+                        Some(GraceControlCmd::Cancel) => {
+                            let now_ms = self.clock.now_utc().timestamp_millis();
+                            GraceRunOutcome::Completed(GraceOutcome {
+                                ts_ms: now_ms,
+                                outcome: GraceResult::Cancelled,
+                            })
                         }
-                    }
+                        Some(GraceControlCmd::Snooze { duration_sec }) => {
+                            let now_ms = self.clock.now_utc().timestamp_millis();
+                            let dur = duration_sec.unwrap_or(params.config.snooze_duration_min * 60);
+                            GraceRunOutcome::Completed(GraceOutcome {
+                                ts_ms: now_ms,
+                                outcome: GraceResult::Snoozed { duration_sec: dur },
+                            })
+                        }
+                        Some(GraceControlCmd::SignalLost) => {
+                            let _ = self
+                                .notifier
+                                .show_info(
+                                    "Signal Lost",
+                                    "Wearable signal lost during Grace Period. Skipping disruptive actions.",
+                                )
+                                .await;
+                            GraceRunOutcome::AsymmetricSignalLost
+                        }
+                    };
+                    return self
+                        .finish_early_exit(&mut fade, active_notice_id, &params, total_sec, phase, outcome)
+                        .await;
                 }
 
                 Some(()) = async {
@@ -183,6 +347,7 @@ impl GraceCoordinator {
                     idle_rx = None;
                     tick_deadline = tokio::time::Instant::now() + Duration::from_secs(1);
 
+                    fade.restore_now(self.action_executor.as_ref()).await;
                     self.publish_tick(&params, remaining_sec, total_sec, phase);
                     tracing::info!(
                         "desktop user activity detected during Grace Period; entering 10s Activity Hold"
@@ -209,21 +374,29 @@ impl GraceCoordinator {
                                 continue;
                             }
                             let now_ms = self.clock.now_utc().timestamp_millis();
-                            if action_key == "cancel" || action_key == "default" {
-                                self.close_notice_if_active(active_notice_id).await;
-                                self.publish_tick(&params, 0, total_sec, phase);
-                                return GraceRunOutcome::Completed(GraceOutcome {
-                                    ts_ms: now_ms,
-                                    outcome: GraceResult::Cancelled,
-                                });
+                            let result = if action_key == "cancel" || action_key == "default" {
+                                Some(GraceResult::Cancelled)
                             } else if action_key == "snooze" {
-                                self.close_notice_if_active(active_notice_id).await;
-                                self.publish_tick(&params, 0, total_sec, phase);
-                                let dur = params.config.snooze_duration_min * 60;
-                                return GraceRunOutcome::Completed(GraceOutcome {
-                                    ts_ms: now_ms,
-                                    outcome: GraceResult::Snoozed { duration_sec: dur },
-                                });
+                                Some(GraceResult::Snoozed {
+                                    duration_sec: params.config.snooze_duration_min * 60,
+                                })
+                            } else {
+                                None
+                            };
+                            if let Some(res) = result {
+                                return self
+                                    .finish_early_exit(
+                                        &mut fade,
+                                        active_notice_id,
+                                        &params,
+                                        total_sec,
+                                        phase,
+                                        GraceRunOutcome::Completed(GraceOutcome {
+                                            ts_ms: now_ms,
+                                            outcome: res,
+                                        }),
+                                    )
+                                    .await;
                             }
                         }
                         NotificationEvent::NotificationClosed { id, reason } => {
@@ -242,19 +415,32 @@ impl GraceCoordinator {
                 _ = tokio::time::sleep_until(tick_deadline) => {
                     tick_deadline += Duration::from_secs(1);
                     remaining_sec = remaining_sec.saturating_sub(1);
+                    if phase == GracePhase::Countdown {
+                        fade.step_tick(
+                            remaining_sec,
+                            self.action_executor.as_ref(),
+                            &params.config.ignore_players,
+                        )
+                        .await;
+                    }
                     self.publish_tick(&params, remaining_sec, total_sec, phase);
 
                     if remaining_sec == 0 {
                         let now_ms = self.clock.now_utc().timestamp_millis();
                         self.close_notice_if_active(active_notice_id).await;
-                        let outcome = match phase {
-                            GracePhase::Countdown => GraceResult::Expired,
-                            GracePhase::ActivityHold => GraceResult::Cancelled,
+                        let (outcome, restore_sink_volume) = match phase {
+                            GracePhase::Countdown => {
+                                (GraceResult::Expired, fade.take_restore_on_expiry())
+                            }
+                            GracePhase::ActivityHold => (GraceResult::Cancelled, None),
                         };
-                        return GraceRunOutcome::Completed(GraceOutcome {
-                            ts_ms: now_ms,
-                            outcome,
-                        });
+                        return GraceRunReport {
+                            outcome: GraceRunOutcome::Completed(GraceOutcome {
+                                ts_ms: now_ms,
+                                outcome,
+                            }),
+                            restore_sink_volume,
+                        };
                     }
 
                     let should_refresh_notice = match phase {
@@ -280,6 +466,24 @@ impl GraceCoordinator {
                     }
                 }
             }
+        }
+    }
+
+    async fn finish_early_exit(
+        &self,
+        fade: &mut GraceFadeState,
+        active_notice_id: u32,
+        params: &GraceRunParams,
+        total_sec: u32,
+        phase: GracePhase,
+        outcome: GraceRunOutcome,
+    ) -> GraceRunReport {
+        fade.restore_now(self.action_executor.as_ref()).await;
+        self.close_notice_if_active(active_notice_id).await;
+        self.publish_tick(params, 0, total_sec, phase);
+        GraceRunReport {
+            outcome,
+            restore_sink_volume: None,
         }
     }
 

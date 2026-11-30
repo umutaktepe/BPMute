@@ -10,7 +10,7 @@ use serde_json::json;
 use tempfile::TempDir;
 
 use bpmute::actions::fake::{FakeActionExecutor, FakeNotifier};
-use bpmute::actions::traits::PowerActionResult;
+use bpmute::actions::traits::{PowerActionResult, SinkVolume};
 use bpmute::calibration::CalibrationState;
 use bpmute::cli::args::{Cli, Command};
 use bpmute::cli::execute_cli;
@@ -1556,21 +1556,21 @@ async fn test_manual_sleeping_recovery_im_awake_and_snooze_ipc_cli_and_later_ons
     }
 }
 
-#[tokio::test(start_paused = true)]
-async fn test_live_config_update_and_reload_grace_urgency_propagation() {
-    async fn wait_for_event(
-        sub: &mut IpcClient,
-        name: &str,
-        pred: impl Fn(&serde_json::Value) -> bool,
-    ) -> serde_json::Value {
-        loop {
-            let ev = sub.next_event().await.unwrap();
-            if ev.event == name && pred(&ev.data) {
-                return ev.data;
-            }
+async fn wait_for_ipc_event(
+    sub: &mut IpcClient,
+    name: &str,
+    pred: impl Fn(&serde_json::Value) -> bool,
+) -> serde_json::Value {
+    loop {
+        let ev = sub.next_event().await.unwrap();
+        if ev.event == name && pred(&ev.data) {
+            return ev.data;
         }
     }
+}
 
+#[tokio::test(start_paused = true)]
+async fn test_live_config_update_and_reload_grace_urgency_propagation() {
     let temp = TempDir::new().unwrap();
     let start_utc = Utc.with_ymd_and_hms(2026, 11, 19, 23, 0, 0).unwrap();
 
@@ -1608,7 +1608,7 @@ async fn test_live_config_update_and_reload_grace_urgency_propagation() {
         .await
         .unwrap();
     assert_eq!(trig1["test_trigger_started"], true);
-    wait_for_event(&mut sub, "GraceTick", |_| true).await;
+    wait_for_ipc_event(&mut sub, "GraceTick", |_| true).await;
     assert!(
         notifier
             .events()
@@ -1620,7 +1620,7 @@ async fn test_live_config_update_and_reload_grace_urgency_propagation() {
     rpc.request("monitor.cancel_grace", json!({}))
         .await
         .unwrap();
-    wait_for_event(&mut sub, "GraceTick", |d| d["remaining_sec"] == 0).await;
+    wait_for_ipc_event(&mut sub, "GraceTick", |d| d["remaining_sec"] == 0).await;
     notifier.clear_events();
 
     // 2. Live config.update to grace_urgency = "critical" -> Urgency::Critical even with power_action = "none"
@@ -1635,7 +1635,7 @@ async fn test_live_config_update_and_reload_grace_urgency_propagation() {
         updated["config"]["notifications"]["grace_urgency"],
         "critical"
     );
-    let cfg_ev = wait_for_event(&mut sub, "ConfigUpdated", |_| true).await;
+    let cfg_ev = wait_for_ipc_event(&mut sub, "ConfigUpdated", |_| true).await;
     assert_eq!(
         cfg_ev["config"]["notifications"]["grace_urgency"],
         "critical"
@@ -1646,7 +1646,7 @@ async fn test_live_config_update_and_reload_grace_urgency_propagation() {
         .await
         .unwrap();
     assert_eq!(trig2["test_trigger_started"], true);
-    wait_for_event(&mut sub, "GraceTick", |_| true).await;
+    wait_for_ipc_event(&mut sub, "GraceTick", |_| true).await;
     assert!(
         notifier
             .events()
@@ -1658,7 +1658,7 @@ async fn test_live_config_update_and_reload_grace_urgency_propagation() {
     rpc.request("monitor.cancel_grace", json!({}))
         .await
         .unwrap();
-    wait_for_event(&mut sub, "GraceTick", |d| d["remaining_sec"] == 0).await;
+    wait_for_ipc_event(&mut sub, "GraceTick", |d| d["remaining_sec"] == 0).await;
     notifier.clear_events();
 
     // 3. Disk edit to grace_urgency = "normal" + power_action = "suspend", followed by config.reload -> Urgency::Normal
@@ -1679,7 +1679,7 @@ async fn test_live_config_update_and_reload_grace_urgency_propagation() {
         .core()
         .handle_confirmed_sleep_onset(start_utc.timestamp_millis() + 60_000)
         .await;
-    wait_for_event(&mut sub, "GraceTick", |_| true).await;
+    wait_for_ipc_event(&mut sub, "GraceTick", |_| true).await;
     assert!(
         notifier
             .events()
@@ -1691,6 +1691,138 @@ async fn test_live_config_update_and_reload_grace_urgency_propagation() {
     rpc.request("monitor.cancel_grace", json!({}))
         .await
         .unwrap();
+
+    daemon.shutdown().await;
+}
+
+#[tokio::test(start_paused = true)]
+async fn test_live_config_update_reload_and_e2e_grace_audio_fade_lifecycle() {
+    let temp = TempDir::new().unwrap();
+    let start_utc = Utc.with_ymd_and_hms(2026, 11, 19, 23, 0, 0).unwrap();
+
+    let executor = Arc::new(FakeActionExecutor::new());
+    executor.set_playing_players(&["org.mpris.MediaPlayer2.vlc"]);
+    executor.set_sink_volume(Some(SinkVolume {
+        level: 0.70,
+        muted: false,
+    }));
+    let mut power_rx = executor.subscribe_power_actions();
+    let notifier = Arc::new(FakeNotifier::new());
+    let (source, _source_tx) = TestWearableSource::new();
+
+    let actions_cfg = ActionsConfig {
+        pause_media: true,
+        power_action: PowerAction::Suspend,
+        grace_period_sec: Some(10),
+        grace_fade_audio: false,
+        ..ActionsConfig::default()
+    };
+
+    let (daemon, paths, _clock) = spawn_test_daemon(
+        &temp,
+        start_utc,
+        actions_cfg,
+        ScheduleConfig::default(),
+        Arc::clone(&executor),
+        Arc::clone(&notifier),
+        Arc::new(source),
+    )
+    .await;
+
+    let mut sub = IpcClient::connect(&paths.socket_path).await.unwrap();
+    sub.request("daemon.subscribe", json!({})).await.unwrap();
+    let _snap = sub.next_event().await.unwrap();
+    let mut rpc = IpcClient::connect(&paths.socket_path).await.unwrap();
+
+    // 1. Enable grace_fade_audio via live config.update -> test-trigger (dry_run) must NOT fade audio.
+    let updated = rpc
+        .request(
+            "config.update",
+            json!({ "actions": { "grace_fade_audio": true, "power_action": "suspend", "grace_period_sec": 10 } }),
+        )
+        .await
+        .unwrap();
+    assert_eq!(updated["config"]["actions"]["grace_fade_audio"], true);
+    let cfg_ev = wait_for_ipc_event(&mut sub, "ConfigUpdated", |_| true).await;
+    assert_eq!(cfg_ev["config"]["actions"]["grace_fade_audio"], true);
+
+    rpc.request("monitor.test_trigger", json!({ "grace_sec": 10 }))
+        .await
+        .unwrap();
+    wait_for_ipc_event(&mut sub, "GraceTick", |d| d["remaining_sec"] == 0).await;
+    assert!(
+        executor.events().is_empty(),
+        "test-trigger dry_run must not fade or touch sink volume: {:?}",
+        executor.events()
+    );
+    assert_eq!(
+        executor.sink_volume(),
+        Some(SinkVolume {
+            level: 0.70,
+            muted: false
+        })
+    );
+
+    // 2. Confirmed sleep onset runs 10s fade -> Pause() -> immediate restore BEFORE Suspend!
+    daemon
+        .core()
+        .handle_confirmed_sleep_onset(start_utc.timestamp_millis() + 60_000)
+        .await;
+    wait_for_ipc_event(&mut sub, "GraceTick", |d| d["remaining_sec"] == 0).await;
+    assert_eq!(power_rx.recv().await, Some(PowerAction::Suspend));
+    tokio::task::yield_now().await;
+
+    let events = executor.events();
+    let pause_idx = events
+        .iter()
+        .position(|e| e == "pause_mpris:[org.mpris.MediaPlayer2.vlc]")
+        .expect("pause_mpris must run");
+    let power_idx = events
+        .iter()
+        .position(|e| e == "power_action:suspend")
+        .expect("suspend must run");
+    assert_eq!(events[pause_idx - 1], "set_sink_volume:0.000");
+    assert_eq!(events[pause_idx + 1], "set_sink_volume:0.700");
+    assert!(pause_idx + 1 < power_idx);
+    assert_eq!(
+        executor.sink_volume(),
+        Some(SinkVolume {
+            level: 0.70,
+            muted: false
+        })
+    );
+    executor.clear_events();
+
+    // 3. Reload from disk with grace_fade_audio = true and cancel mid-grace -> immediate restore.
+    std::fs::write(
+        &paths.config_file,
+        "schema_version = 1\n[actions]\npause_media = true\npower_action = \"none\"\ngrace_period_sec = 60\ngrace_fade_audio = true\n",
+    )
+    .unwrap();
+    let reloaded = rpc.request("config.reload", json!({})).await.unwrap();
+    assert_eq!(reloaded["config"]["actions"]["grace_fade_audio"], true);
+
+    daemon
+        .core()
+        .handle_confirmed_sleep_onset(start_utc.timestamp_millis() + 120_000)
+        .await;
+    wait_for_ipc_event(&mut sub, "GraceTick", |d| d["remaining_sec"] == 57).await;
+    assert!(
+        executor.sink_volume().unwrap().level < 0.70,
+        "volume should be actively fading before cancel"
+    );
+    rpc.request("monitor.cancel_grace", json!({}))
+        .await
+        .unwrap();
+    wait_for_ipc_event(&mut sub, "GraceTick", |d| d["remaining_sec"] == 0).await;
+    assert_eq!(
+        executor.sink_volume(),
+        Some(SinkVolume {
+            level: 0.70,
+            muted: false
+        }),
+        "cancel mid-grace must restore original 0.70 volume immediately"
+    );
 
     daemon.shutdown().await;
 }

@@ -7,12 +7,13 @@ use crate::daemon::DaemonClock;
 use super::traits::{ActionError, ActionExecutor, Notifier, PowerActionResult};
 
 /// Context parameters passed into the Sleep Action Pipeline.
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq)]
 pub struct PipelineContext {
     pub session_id: String,
     pub wearable_id: String,
     pub event: String,
     pub dry_run: bool,
+    pub restore_sink_volume: Option<f64>,
 }
 
 /// Execution outcome report from [`SleepActionPipeline::execute`].
@@ -73,13 +74,21 @@ impl SleepActionPipeline {
 
         let mut result = PipelineResult::default();
 
-        // 1. Concurrent MPRIS2 Pause()
-        if config.pause_media {
-            let paused = self
-                .executor
-                .pause_mpris_players(&config.ignore_players)
-                .await?;
-            result.paused_players = paused;
+        // 1. Concurrent MPRIS2 Pause() followed immediately by Grace Audio Fade volume restore
+        let pause_res = if config.pause_media {
+            Some(
+                self.executor
+                    .pause_mpris_players(&config.ignore_players)
+                    .await,
+            )
+        } else {
+            None
+        };
+        if let Some(level) = ctx.restore_sink_volume {
+            let _ = self.executor.set_default_sink_volume(level).await;
+        }
+        if let Some(res) = pause_res {
+            result.paused_players = res?;
         }
 
         // 2. 1.5s Settle delay only if >= 1 player was paused and subsequent steps follow

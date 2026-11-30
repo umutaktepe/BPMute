@@ -34,7 +34,7 @@ pub(crate) fn render_settings(app: &TuiApp, area: Rect, buf: &mut Buffer, hit_ma
 
     let left_chunks = Layout::default()
         .direction(Direction::Vertical)
-        .constraints([Constraint::Length(12), Constraint::Min(6)])
+        .constraints([Constraint::Length(13), Constraint::Min(5)])
         .split(col_chunks[0]);
 
     render_core_preferences(app, left_chunks[0], buf, hit_map);
@@ -183,6 +183,12 @@ fn core_preference_value(cfg: &Config, pref: CorePreference) -> String {
             GraceUrgency::Auto => "Auto",
             GraceUrgency::Normal => "Normal",
             GraceUrgency::Critical => "Critical",
+        }
+        .to_string(),
+        CorePreference::GraceAudioFade => if cfg.actions.grace_fade_audio {
+            "ON"
+        } else {
+            "OFF"
         }
         .to_string(),
     }

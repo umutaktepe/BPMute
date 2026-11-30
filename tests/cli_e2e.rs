@@ -358,6 +358,19 @@ async fn real_daemon_cli_config_edit_and_sighup_live_reload_without_dropping_sub
         show_json["config"]["notifications"]["grace_urgency"],
         "auto"
     );
+    assert_eq!(show_json["config"]["actions"]["grace_fade_audio"], false);
+
+    let show_fade_env_out = base_cli_cmd(&temp)
+        .env("BPMUTE_ACTIONS_GRACE_FADE_AUDIO", "true")
+        .args(["config", "show", "--json"])
+        .output()
+        .unwrap();
+    assert_eq!(show_fade_env_out.status.code(), Some(0));
+    let show_fade_env_json: Value = serde_json::from_slice(&show_fade_env_out.stdout).unwrap();
+    assert_eq!(
+        show_fade_env_json["config"]["actions"]["grace_fade_audio"],
+        true
+    );
 
     let show_env_out = base_cli_cmd(&temp)
         .env("BPMUTE_NOTIFICATIONS_GRACE_URGENCY", "critical")
@@ -402,11 +415,11 @@ async fn real_daemon_cli_config_edit_and_sighup_live_reload_without_dropping_sub
         Some(2)
     );
 
-    // `bpmute config edit` with mock EDITOR updating sensitivity and grace_urgency.
+    // `bpmute config edit` with mock EDITOR updating sensitivity, grace_urgency, and grace_fade_audio.
     let ok_editor = temp.path().join("ok-editor.sh");
     fs::write(
         &ok_editor,
-        "#!/bin/sh\nsed -i 's/sensitivity = \"balanced\"/sensitivity = \"conservative\"/; s/grace_urgency = \"auto\"/grace_urgency = \"critical\"/' \"$1\"\n",
+        "#!/bin/sh\nsed -i 's/sensitivity = \"balanced\"/sensitivity = \"conservative\"/; s/grace_urgency = \"auto\"/grace_urgency = \"critical\"/; s/grace_fade_audio = false/grace_fade_audio = true/' \"$1\"\n",
     )
     .unwrap();
     fs::set_permissions(&ok_editor, fs::Permissions::from_mode(0o755)).unwrap();
@@ -456,6 +469,7 @@ async fn real_daemon_cli_config_edit_and_sighup_live_reload_without_dropping_sub
         cfg_ev.data["config"]["notifications"]["grace_urgency"],
         "critical"
     );
+    assert_eq!(cfg_ev.data["config"]["actions"]["grace_fade_audio"], true);
 
     // Corrupt config via mock EDITOR -> `config edit` exits 2.
     let bad_editor = temp.path().join("bad-editor.sh");

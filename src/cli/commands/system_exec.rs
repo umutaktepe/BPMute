@@ -1,11 +1,8 @@
-use std::fs;
 use std::io;
-use std::os::unix::fs::PermissionsExt;
-use std::path::{Path, PathBuf};
 use std::process::Command as ProcessCommand;
 
 use crate::exit_code::ExitCode;
-use crate::paths::EnvSource;
+use crate::paths::{EnvSource, resolve_program_in_env};
 
 pub(crate) const SYSTEMD_SERVICE_NAME: &str = "bpmute.service";
 
@@ -94,35 +91,6 @@ fn build_command(program: &str, args: &[&str], env: &dyn EnvSource) -> io::Resul
         }
     }
     Ok(cmd)
-}
-
-/// Checks whether `path` refers to a regular file (following symlinks) with at least one execute bit.
-pub fn is_executable_file(path: &Path) -> bool {
-    fs::metadata(path)
-        .map(|meta| meta.is_file() && (meta.permissions().mode() & 0o111 != 0))
-        .unwrap_or(false)
-}
-
-/// Resolves `program` against injected `EnvSource` `PATH` (or directly if it contains `/`).
-pub fn resolve_program_in_env(program: &str, env: &dyn EnvSource) -> Option<PathBuf> {
-    if program.is_empty() {
-        return None;
-    }
-    if program.contains('/') {
-        let candidate = PathBuf::from(program);
-        return is_executable_file(&candidate).then_some(candidate);
-    }
-    let path_var = env.get("PATH")?;
-    for dir in path_var.split(':') {
-        if dir.is_empty() {
-            continue;
-        }
-        let candidate = Path::new(dir).join(program);
-        if is_executable_file(&candidate) {
-            return Some(candidate);
-        }
-    }
-    None
 }
 
 /// Maps an I/O error spawning `systemctl`/`journalctl` to a semantic CLI exit code.

@@ -105,6 +105,35 @@ pub fn split_shell_words(raw: &str) -> Option<Vec<String>> {
     Some(parts)
 }
 
+/// Checks whether `path` refers to a regular file (following symlinks) with at least one execute bit.
+pub fn is_executable_file(path: &Path) -> bool {
+    fs::metadata(path)
+        .map(|meta| meta.is_file() && (meta.permissions().mode() & 0o111 != 0))
+        .unwrap_or(false)
+}
+
+/// Resolves `program` against injected [`EnvSource`] `PATH` (or directly if it contains `/`).
+pub fn resolve_program_in_env(program: &str, env: &dyn EnvSource) -> Option<PathBuf> {
+    if program.is_empty() {
+        return None;
+    }
+    if program.contains('/') {
+        let candidate = PathBuf::from(program);
+        return is_executable_file(&candidate).then_some(candidate);
+    }
+    let path_var = env.get("PATH")?;
+    for dir in path_var.split(':') {
+        if dir.is_empty() {
+            continue;
+        }
+        let candidate = Path::new(dir).join(program);
+        if is_executable_file(&candidate) {
+            return Some(candidate);
+        }
+    }
+    None
+}
+
 /// Errors that can occur while resolving XDG/CLI/env filesystem paths.
 #[derive(Debug, Error)]
 pub enum PathResolutionError {

@@ -570,6 +570,15 @@ impl TuiApp {
                     ..Default::default()
                 }))
             }
+            CorePreference::GraceAudioFade => {
+                Some(TuiCommand::ConfigUpdate(crate::config::ConfigPatch {
+                    actions: Some(crate::config::ActionsPatch {
+                        grace_fade_audio: Some(!cfg.actions.grace_fade_audio),
+                        ..Default::default()
+                    }),
+                    ..Default::default()
+                }))
+            }
         }
     }
 

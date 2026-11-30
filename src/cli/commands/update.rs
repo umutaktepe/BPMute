@@ -3,11 +3,10 @@ use std::path::{Path, PathBuf};
 
 use crate::cli::commands::system_exec::{
     OsSystemRunner, SYSTEMD_SERVICE_NAME, SystemRunner, classify_systemd_io_error,
-    classify_systemd_stderr, command_failure_detail, io_error_exit_code, is_executable_file,
-    resolve_program_in_env,
+    classify_systemd_stderr, command_failure_detail, io_error_exit_code,
 };
 use crate::exit_code::ExitCode;
-use crate::paths::EnvSource;
+use crate::paths::{EnvSource, is_executable_file, resolve_program_in_env};
 
 const UPDATER_BINARY: &str = "bpmute-update";
 const INSTALLER_URL: &str =

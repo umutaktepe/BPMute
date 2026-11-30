@@ -453,6 +453,7 @@ pub struct ActionsConfig {
     pub snooze_duration_min: u32,
     pub dry_run: bool,
     pub strict_idle_backend: bool,
+    pub grace_fade_audio: bool,
 }
 
 impl Default for ActionsConfig {
@@ -469,6 +470,7 @@ impl Default for ActionsConfig {
             snooze_duration_min: 30,
             dry_run: false,
             strict_idle_backend: false,
+            grace_fade_audio: false,
         }
     }
 }

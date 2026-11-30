@@ -259,6 +259,9 @@ fn apply_env_overrides(config: &mut Config, env: &dyn EnvSource) -> Result<(), C
         config.actions.strict_idle_backend =
             parse_env_bool("BPMUTE_ACTIONS_STRICT_IDLE_BACKEND", &val)?;
     }
+    if let Some(val) = non_empty_env(env, "BPMUTE_ACTIONS_GRACE_FADE_AUDIO") {
+        config.actions.grace_fade_audio = parse_env_bool("BPMUTE_ACTIONS_GRACE_FADE_AUDIO", &val)?;
+    }
 
     if let Some(val) = non_empty_env(env, "BPMUTE_NOTIFICATIONS_CONNECTION_LIFECYCLE") {
         config.notifications.connection_lifecycle =

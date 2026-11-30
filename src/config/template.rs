@@ -39,6 +39,8 @@ power_action = "none"
 snooze_duration_min = 30
 dry_run = false
 strict_idle_backend = false
+# Gradually attenuate default audio sink volume across the Grace Period before pausing media.
+grace_fade_audio = false
 
 [notifications]
 connection_lifecycle = true

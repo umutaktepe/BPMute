@@ -114,6 +114,7 @@ pub struct ActionsPatch {
     pub snooze_duration_min: Option<u32>,
     pub dry_run: Option<bool>,
     pub strict_idle_backend: Option<bool>,
+    pub grace_fade_audio: Option<bool>,
 }
 
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
@@ -293,7 +294,8 @@ fn apply_actions_patch(root: &mut Table, actions: &ActionsPatch) -> Result<(), C
         || !actions.grace_period_sec.is_unchanged()
         || actions.snooze_duration_min.is_some()
         || actions.dry_run.is_some()
-        || actions.strict_idle_backend.is_some();
+        || actions.strict_idle_backend.is_some()
+        || actions.grace_fade_audio.is_some();
 
     if !has_any {
         return Ok(());
@@ -336,6 +338,9 @@ fn apply_actions_patch(root: &mut Table, actions: &ActionsPatch) -> Result<(), C
     }
     if let Some(v) = actions.strict_idle_backend {
         set_table_value(table, "strict_idle_backend", Value::from(v));
+    }
+    if let Some(v) = actions.grace_fade_audio {
+        set_table_value(table, "grace_fade_audio", Value::from(v));
     }
     Ok(())
 }

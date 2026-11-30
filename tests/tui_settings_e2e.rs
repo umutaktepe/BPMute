@@ -254,18 +254,18 @@ fn test_mouse_settings_preferences_two_click_and_wheel() {
     assert_eq!(app.handle_event(mouse_scroll_up(ls_col, ls_row)), None);
     assert_eq!(app.selected_setting_idx, 0);
 
-    for expected in 1..=7 {
+    for expected in 1..=8 {
         assert_eq!(app.handle_event(mouse_scroll_down(ls_col, ls_row)), None);
         assert_eq!(app.selected_setting_idx, expected);
     }
-    // Clamps at 7
+    // Clamps at 8
     assert_eq!(app.handle_event(mouse_scroll_down(ls_col, ls_row)), None);
-    assert_eq!(app.selected_setting_idx, 7);
+    assert_eq!(app.selected_setting_idx, 8);
 
     // Scrolling outside Core Preferences (e.g. over System Settings & Storage) does not move selection
     let (stor_col, stor_row) = find_text_coords(buf_off, "System Settings & Storage").unwrap();
     assert_eq!(app.handle_event(mouse_scroll_up(stor_col, stor_row)), None);
-    assert_eq!(app.selected_setting_idx, 7);
+    assert_eq!(app.selected_setting_idx, 8);
 }
 
 #[test]
@@ -1824,6 +1824,120 @@ async fn test_real_socket_settings_grace_urgency_roundtrip_e2e() {
             a.active_config
                 .as_ref()
                 .is_some_and(|c| c.notifications.grace_urgency == expected)
+        })
+        .await;
+    }
+
+    h.shutdown().await;
+}
+
+#[test]
+fn test_settings_grace_audio_fade_rendering_toggling_and_ascii() {
+    use bpmute::config::{ActionsPatch, ConfigPatch};
+
+    let expected_cmd = |enabled| {
+        Some(TuiCommand::ConfigUpdate(ConfigPatch {
+            actions: Some(ActionsPatch {
+                grace_fade_audio: Some(enabled),
+                ..Default::default()
+            }),
+            ..Default::default()
+        }))
+    };
+
+    for (ascii, no_color) in [(false, false), (true, true)] {
+        let mut app = TuiApp::new(false, ascii, no_color);
+        app.daemon_connected = true;
+        app.active_tab = Tab::Settings;
+        app.active_config = Some(bpmute::config::Config::default());
+
+        let mut terminal = Terminal::new(TestBackend::new(80, 24)).unwrap();
+        terminal
+            .draw(|f| app.render(f.area(), f.buffer_mut()))
+            .unwrap();
+        let out = buffer_to_string(terminal.backend().buffer());
+        assert!(
+            out.contains("Grace Fade") && out.contains("[ OFF ]"),
+            "Settings must render Grace Fade = OFF (ascii={ascii}):\n{out}"
+        );
+        assert!(
+            out.contains("[Space/Enter] Edit/Toggle"),
+            "Core Preferences hint must remain visible below Grace Fade at 80x24:\n{out}"
+        );
+        if ascii {
+            assert!(
+                out.is_ascii(),
+                "ASCII Settings output must stay ASCII:\n{out}"
+            );
+        }
+
+        // Two-click HitMap selects row 8, then toggles OFF -> ON
+        let (gf_col, gf_row) = find_text_coords(terminal.backend().buffer(), "Grace Fade").unwrap();
+        assert_eq!(app.handle_event(mouse_left_click(gf_col + 2, gf_row)), None);
+        assert_eq!(app.selected_setting_idx, 8);
+
+        let cmd_on = app.handle_event(mouse_left_click(gf_col + 2, gf_row));
+        assert_eq!(cmd_on, expected_cmd(true));
+
+        let mut cfg_on = app.active_config.clone().unwrap();
+        cfg_on.actions.grace_fade_audio = true;
+        app.handle_ipc(IpcEvent::ConfigLoaded(cfg_on));
+        terminal
+            .draw(|f| app.render(f.area(), f.buffer_mut()))
+            .unwrap();
+        let out_on = buffer_to_string(terminal.backend().buffer());
+        assert!(
+            out_on.contains("Grace Fade") && out_on.contains("[ ON ]"),
+            "Settings must render Grace Fade = ON:\n{out_on}"
+        );
+
+        let mut term_min = Terminal::new(TestBackend::new(60, 18)).unwrap();
+        term_min
+            .draw(|f| app.render(f.area(), f.buffer_mut()))
+            .unwrap();
+        let out_min = buffer_to_string(term_min.backend().buffer());
+        assert!(
+            out_min.contains("Grace Fade"),
+            "Grace Fade row must fit at 60x18:\n{out_min}"
+        );
+
+        let cmd_off = app.handle_event(TuiEvent::Key(key(KeyCode::Char(' '))));
+        assert_eq!(cmd_off, expected_cmd(false));
+    }
+}
+
+#[tokio::test(start_paused = true)]
+async fn test_real_socket_settings_grace_fade_audio_roundtrip_e2e() {
+    let mut h = RealSocketTuiHarness::spawn(1, false).await;
+
+    h.app.handle_event(TuiEvent::Key(key(KeyCode::Char('4'))));
+    assert_eq!(h.app.active_tab, Tab::Settings);
+    assert!(
+        !h.app
+            .active_config
+            .as_ref()
+            .unwrap()
+            .actions
+            .grace_fade_audio
+    );
+
+    // Navigate down 8 times to Grace Fade (index 8)
+    for _ in 0..8 {
+        h.app.handle_event(TuiEvent::Key(key(KeyCode::Char('j'))));
+    }
+    assert_eq!(h.app.selected_setting_idx, 8);
+
+    // false -> true -> false over real Unix socket
+    for expected in [true, false] {
+        let cmd = h
+            .app
+            .handle_event(TuiEvent::Key(key(KeyCode::Enter)))
+            .expect("toggling Grace Fade must emit ConfigUpdate");
+        h.cmd_tx.send(cmd).await.unwrap();
+        wait_for_app_state_with_cmds(&mut h.app, &mut h.event_rx, Some(&h.cmd_tx), |a| {
+            a.active_config
+                .as_ref()
+                .is_some_and(|c| c.actions.grace_fade_audio == expected)
         })
         .await;
     }

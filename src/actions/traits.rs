@@ -80,6 +80,15 @@ pub enum PowerActionResult {
     Failed(String),
 }
 
+/// Snapshot of the default audio sink's output volume and mute state (ADR-0017).
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct SinkVolume {
+    /// Normalized linear volume level (`0.0` = 0%, `1.0` = 100%, may exceed `1.0` if over-amplified).
+    pub level: f64,
+    /// Whether the default sink is currently muted.
+    pub muted: bool,
+}
+
 /// Notification interaction or dismissal signal.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum NotificationEvent {
@@ -133,6 +142,14 @@ pub trait ActionExecutor: Send + Sync {
     /// Returns `true` if any player transitions from `"Paused"` or `"Stopped"` back to
     /// `PlaybackStatus == "Playing"`, or `false` on clean completion / timeout.
     fn watch_mpris_resume<'a>(&'a self, paused_players: &'a [String]) -> BoxFuture<'a, bool>;
+
+    /// Reads the current default audio sink volume and mute state (`wpctl` / `pactl`),
+    /// returning `None` if no supported audio tool is available or the audio server is unreachable.
+    fn get_default_sink_volume(&self) -> BoxFuture<'_, Option<SinkVolume>>;
+
+    /// Sets the default audio sink volume level (`0.0` = 0%, `1.0` = 100%), returning `true`
+    /// if a backend applied the update or `false` if unavailable/unreachable.
+    fn set_default_sink_volume(&self, level: f64) -> BoxFuture<'_, bool>;
 }
 
 /// Boundary trait for interactive desktop notification management (ADR-0006).

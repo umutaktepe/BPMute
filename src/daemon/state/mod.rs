@@ -190,6 +190,7 @@ impl DaemonCore {
             Arc::clone(&clock),
         ));
         let coordinator = Arc::new(GraceCoordinator::new(
+            Arc::clone(&action_executor),
             Arc::clone(&notifier),
             Arc::clone(&idle_probe),
             Arc::clone(&clock),

@@ -636,3 +636,77 @@ fn notifications_grace_urgency_defaults_validation_env_and_patch() {
     assert!(disk.contains("# inline"));
     assert!(disk.contains("grace_urgency = \"critical\""));
 }
+
+#[test]
+fn actions_grace_fade_audio_defaults_env_template_and_patch() {
+    let temp = TempDir::new().expect("tempdir");
+    let config_path = temp.path().join("bpmute/config.toml");
+    let env = MapEnv::new();
+    let cli = CliOverrides::default();
+
+    // 1. Default is false, and legacy [actions] omitting grace_fade_audio defaults to false.
+    let loaded_default =
+        LoadedConfig::from_toml_str("schema_version = 1\n", &env, &cli).expect("valid minimal");
+    assert!(!loaded_default.config.actions.grace_fade_audio);
+
+    let legacy_toml = "schema_version = 1\n[actions]\npause_media = true\n";
+    let loaded_legacy =
+        LoadedConfig::from_toml_str(legacy_toml, &env, &cli).expect("legacy config valid");
+    assert!(loaded_legacy.config.actions.pause_media);
+    assert!(!loaded_legacy.config.actions.grace_fade_audio);
+
+    // 2. Template includes grace_fade_audio = false and parses cleanly.
+    init_config_file(&config_path, false).expect("init succeeds");
+    let template_text = fs::read_to_string(&config_path).unwrap();
+    assert!(template_text.contains("grace_fade_audio = false"));
+
+    // 3. Explicit true/false parse, invalid type fails with exit 2.
+    let enabled = LoadedConfig::from_toml_str(
+        "schema_version = 1\n[actions]\ngrace_fade_audio = true\n",
+        &env,
+        &cli,
+    )
+    .expect("valid grace_fade_audio");
+    assert!(enabled.config.actions.grace_fade_audio);
+
+    let bad_toml = "schema_version = 1\n[actions]\ngrace_fade_audio = \"yes\"\n";
+    let err = LoadedConfig::from_toml_str(bad_toml, &env, &cli).expect_err("invalid bool");
+    assert_eq!(err.exit_code(), ExitCode::UsageOrConfigError);
+
+    // 4. Env override BPMUTE_ACTIONS_GRACE_FADE_AUDIO overrides TOML and validates.
+    let true_env = MapEnv::new().with("BPMUTE_ACTIONS_GRACE_FADE_AUDIO", "true");
+    let from_env = LoadedConfig::from_toml_str(
+        "schema_version = 1\n[actions]\ngrace_fade_audio = false\n",
+        &true_env,
+        &cli,
+    )
+    .expect("env override should succeed");
+    assert!(from_env.config.actions.grace_fade_audio);
+
+    let bad_env = MapEnv::new().with("BPMUTE_ACTIONS_GRACE_FADE_AUDIO", "maybe");
+    let env_err = LoadedConfig::from_toml_str("schema_version = 1\n", &bad_env, &cli)
+        .expect_err("invalid env bool must fail");
+    assert_eq!(env_err.exit_code(), ExitCode::UsageOrConfigError);
+
+    // 5. Patching preserves comments and updates actions.grace_fade_audio.
+    fs::write(
+        &config_path,
+        "# header\nschema_version = 1\n\n[actions]\n# keep comment\npause_media = true\ngrace_fade_audio = false # inline\n",
+    )
+    .unwrap();
+    let patch: ConfigPatch = serde_json::from_str(r#"{"actions": {"grace_fade_audio": true}}"#)
+        .expect("patch json parses");
+    assert_eq!(
+        patch.actions,
+        Some(ActionsPatch {
+            grace_fade_audio: Some(true),
+            ..Default::default()
+        })
+    );
+    let patched = patch_config_file(&config_path, &patch, &env, &cli).expect("patch succeeds");
+    assert!(patched.config.actions.grace_fade_audio);
+    let disk = fs::read_to_string(&config_path).unwrap();
+    assert!(disk.contains("# keep comment"));
+    assert!(disk.contains("# inline"));
+    assert!(disk.contains("grace_fade_audio = true"));
+}
