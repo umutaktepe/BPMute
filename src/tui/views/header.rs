@@ -68,7 +68,61 @@ pub(crate) fn render_global_banner(
         render_grace_banner(grace, app, area, buf, hit_map);
     } else if let Some(ref fb) = app.op_feedback {
         render_op_feedback_banner(fb, app, area, buf);
+    } else if app.show_sleeping_recovery_banner() {
+        render_sleeping_banner(app, area, buf, hit_map);
     }
+}
+
+fn render_action_banner(
+    leading: String,
+    cancel_label: &'static str,
+    snooze_label: &'static str,
+    style: ratatui::style::Style,
+    area: Rect,
+    buf: &mut Buffer,
+    hit_map: &mut HitMap,
+) {
+    let leading_span = Span::raw(leading);
+    let cancel_span = Span::raw(cancel_label);
+    let gap_span = Span::raw("  ");
+    let snooze_span = Span::raw(snooze_label);
+    let trailing_span = Span::raw(" ");
+
+    let cancel_x = area.x.saturating_add(leading_span.width() as u16);
+    let cancel_w = cancel_span.width() as u16;
+    let snooze_x = cancel_x
+        .saturating_add(cancel_w)
+        .saturating_add(gap_span.width() as u16);
+    let snooze_w = snooze_span.width() as u16;
+
+    push_row_click(hit_map, area, cancel_x, cancel_w, ClickTarget::CancelGrace);
+    push_row_click(hit_map, area, snooze_x, snooze_w, ClickTarget::SnoozeGrace);
+
+    let line = Line::from(vec![
+        leading_span,
+        cancel_span,
+        gap_span,
+        snooze_span,
+        trailing_span,
+    ]);
+    Paragraph::new(line).style(style).render(area, buf);
+}
+
+fn render_sleeping_banner(app: &TuiApp, area: Rect, buf: &mut Buffer, hit_map: &mut HitMap) {
+    let leading = if area.width >= 72 {
+        " SLEEPING: Sleep triggered | ".to_string()
+    } else {
+        " SLEEPING | ".to_string()
+    };
+    render_action_banner(
+        leading,
+        "[c] I'm Awake (FP)",
+        "[s] Snooze",
+        app.theme.banner_sleeping(),
+        area,
+        buf,
+        hit_map,
+    );
 }
 
 fn render_op_feedback_banner(fb: &OpFeedback, app: &TuiApp, area: Rect, buf: &mut Buffer) {
@@ -126,32 +180,15 @@ fn render_grace_banner(
         }
     };
 
-    let leading_span = Span::raw(leading);
-    let cancel_span = Span::raw(cancel_label);
-    let gap_span = Span::raw("  ");
-    let snooze_span = Span::raw(snooze_label);
-    let trailing_span = Span::raw(" ");
-
-    let cancel_x = area.x.saturating_add(leading_span.width() as u16);
-    let cancel_w = cancel_span.width() as u16;
-    let snooze_x = cancel_x
-        .saturating_add(cancel_w)
-        .saturating_add(gap_span.width() as u16);
-    let snooze_w = snooze_span.width() as u16;
-
-    push_row_click(hit_map, area, cancel_x, cancel_w, ClickTarget::CancelGrace);
-    push_row_click(hit_map, area, snooze_x, snooze_w, ClickTarget::SnoozeGrace);
-
-    let line = Line::from(vec![
-        leading_span,
-        cancel_span,
-        gap_span,
-        snooze_span,
-        trailing_span,
-    ]);
-    let style = app.theme.banner_grace();
-    let p = Paragraph::new(line).style(style);
-    p.render(area, buf);
+    render_action_banner(
+        leading,
+        cancel_label,
+        snooze_label,
+        app.theme.banner_grace(),
+        area,
+        buf,
+        hit_map,
+    );
 }
 
 fn render_offline_banner(app: &TuiApp, area: Rect, buf: &mut Buffer) {

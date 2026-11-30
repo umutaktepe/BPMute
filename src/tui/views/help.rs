@@ -97,7 +97,7 @@ pub(crate) fn render_help(app: &TuiApp, area: Rect, buf: &mut Buffer, hit_map: &
         Line::from(vec![
             t("   "),
             k("c / s        "),
-            t("Cancel (I'm Awake) / Snooze during active Grace Period"),
+            t("Cancel (I'm Awake FP) / Snooze (Grace Period, or Sleeping on Dashboard)"),
         ]),
         Line::from(""),
         Line::from(vec![h(" Wearables Tab:")]),

@@ -170,6 +170,17 @@ impl Theme {
         }
     }
 
+    pub fn banner_sleeping(&self) -> Style {
+        if self.no_color {
+            Style::default().add_modifier(Modifier::REVERSED | Modifier::BOLD)
+        } else {
+            Style::default()
+                .fg(Color::Black)
+                .bg(Color::Cyan)
+                .add_modifier(Modifier::BOLD)
+        }
+    }
+
     pub fn banner_offline(&self) -> Style {
         if self.no_color {
             Style::default().add_modifier(Modifier::REVERSED)

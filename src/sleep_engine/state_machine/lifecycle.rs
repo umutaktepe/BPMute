@@ -172,18 +172,21 @@ impl SleepEngine {
                 }
             }
             GraceResult::Snoozed { duration_sec } => {
-                if self.state == DetectorState::Confirmed {
+                if matches!(
+                    self.state,
+                    DetectorState::Confirmed | DetectorState::Sleeping
+                ) {
+                    let reason = if self.state == DetectorState::Sleeping {
+                        "sleeping snoozed"
+                    } else {
+                        "grace period snoozed"
+                    };
                     self.snooze_count = self.snooze_count.saturating_add(1);
                     let until = ts_ms.saturating_add(i64::from(duration_sec).saturating_mul(1000));
                     self.suppress_candidate_until_ms = Some(until);
                     self.baseline.on_desktop_wake_hint();
-                    self.return_to_monitoring(
-                        ts_ms,
-                        true,
-                        p_sleep,
-                        "grace period snoozed",
-                        outputs,
-                    );
+                    self.clear_sleeping_accumulators();
+                    self.return_to_monitoring(ts_ms, true, p_sleep, reason, outputs);
                 }
             }
             GraceResult::AbortedNoPenalty => {

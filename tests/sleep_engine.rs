@@ -3637,3 +3637,169 @@ fn session_summary_tracks_explicit_warmup_completion_independent_of_fallback_hr(
     assert!(!second_summary.warmup_completed);
     assert!(second_summary.is_incomplete_warmup_without_onset());
 }
+
+#[test]
+fn sleeping_snooze_and_rapid_wake_recover_to_monitoring_and_allow_later_genuine_onset() {
+    fn drive_to_sleeping(eng: &mut SleepEngine) -> i64 {
+        eng.handle_event(EngineEvent::StreamState(StreamState {
+            ts_ms: 0,
+            status: StreamStatus::Streaming,
+        }));
+        let _ = push_calm_wake(eng, 1, 600, 68.0, true);
+        let (_, conf_sec) =
+            push_sleep_until_state(eng, 601, 1400, 68.0, 56.0, true, DetectorState::Confirmed);
+        let _ = push_sleep(eng, conf_sec + 1, conf_sec + 30, 56.0, 56.0, true);
+        eng.handle_event(EngineEvent::GraceOutcome(GraceOutcome {
+            ts_ms: (conf_sec + 30) * 1000,
+            outcome: GraceResult::Expired,
+        }));
+        assert_eq!(eng.state(), DetectorState::Sleeping);
+        conf_sec
+    }
+
+    // 1) Snooze while in Sleeping: zero FP, clears sleeping accumulators, unfreezes baseline,
+    //    suppresses Candidate for duration_sec, and allows a later genuine sleep onset in the same session.
+    let mut eng = default_engine();
+    let conf_sec = drive_to_sleeping(&mut eng);
+
+    // Accumulate 10 minutes of false sleeping epochs at ~56 BPM so sleep_samples / post_trigger_sleep_sec are populated.
+    let _ = push_calm_wake(&mut eng, conf_sec + 31, conf_sec + 630, 56.0, true);
+    assert_eq!(eng.state(), DetectorState::Sleeping);
+
+    // Snooze for 600s (10 min) while in Sleeping.
+    let snooze_ts_ms = (conf_sec + 631) * 1000;
+    let snooze_out = eng.handle_event(EngineEvent::GraceOutcome(GraceOutcome {
+        ts_ms: snooze_ts_ms,
+        outcome: GraceResult::Snoozed { duration_sec: 600 },
+    }));
+    assert_eq!(eng.state(), DetectorState::Monitoring);
+    assert!(
+        snooze_out.iter().any(|o| matches!(
+            o,
+            EngineOutput::StateChanged {
+                from: DetectorState::Sleeping,
+                to: DetectorState::Monitoring,
+                ..
+            }
+        )),
+        "Snooze in Sleeping must emit StateChanged(Sleeping -> Monitoring)"
+    );
+    assert!(
+        !snooze_out
+            .iter()
+            .any(|o| matches!(o, EngineOutput::FalsePositiveRecorded { .. })),
+        "Snooze in Sleeping must emit zero FalsePositiveRecorded"
+    );
+
+    // Subsequent wake epochs during snooze suppression unfreeze baseline and do not enter Candidate.
+    let mid_snooze_out = push_calm_wake(&mut eng, conf_sec + 632, conf_sec + 691, 67.0, true);
+    assert_eq!(eng.state(), DetectorState::Monitoring);
+    let last_monitoring_ep = mid_snooze_out
+        .iter()
+        .rev()
+        .find_map(|o| match o {
+            EngineOutput::EpochEmitted(ep) => Some(ep),
+            _ => None,
+        })
+        .expect("Monitoring epoch emitted after Snooze");
+    assert!(
+        !last_monitoring_ep.baseline_frozen,
+        "Quiet-Wake Baseline must be unfrozen on waking Monitoring epochs after Sleeping Snooze"
+    );
+
+    // Even sleep-depth HR before snooze_ts_ms + 600_000 must stay in Monitoring.
+    let _ = push_calm_wake(&mut eng, conf_sec + 692, conf_sec + 1150, 54.0, true);
+    assert_eq!(
+        eng.state(),
+        DetectorState::Monitoring,
+        "Candidate must stay suppressed until Snooze duration expires"
+    );
+
+    // Snapshots taken before a second onset must reflect cleared sleeping accumulators.
+    let cleared_snap =
+        eng.force_close_session((conf_sec + 1151) * 1000, SessionEndReason::StreamEnded);
+    let cleared_summary = extract_session_ended(&cleared_snap);
+    assert_eq!(cleared_summary.snooze_count, 1);
+    assert_eq!(cleared_summary.fp_count, 0);
+    assert_eq!(cleared_summary.grace_cancel_count, 0);
+    assert_eq!(cleared_summary.rapid_wake_fp_count, 0);
+    assert_eq!(cleared_summary.sleeping_ts_ms, None);
+    assert_eq!(cleared_summary.candidate_ts_ms, None);
+    assert_eq!(cleared_summary.confirmed_ts_ms, None);
+    assert_eq!(cleared_summary.post_trigger_sleep_sec, 0);
+    assert_eq!(cleared_summary.sleep_mu_hr, None);
+
+    // 2) Full single-session recovery -> subsequent genuine sleep onset for BOTH Snooze and I'm Awake (PostTriggerRapidWake).
+    for use_snooze in [true, false] {
+        let mut eng2 = default_engine();
+        let c1_sec = drive_to_sleeping(&mut eng2);
+        let _ = push_sleep(&mut eng2, c1_sec + 31, c1_sec + 150, 56.0, 56.0, true);
+
+        let recover_sec = c1_sec + 151;
+        let outcome = if use_snooze {
+            GraceResult::Snoozed { duration_sec: 300 }
+        } else {
+            GraceResult::PostTriggerRapidWake
+        };
+        eng2.handle_event(EngineEvent::GraceOutcome(GraceOutcome {
+            ts_ms: recover_sec * 1000,
+            outcome,
+        }));
+        assert_eq!(eng2.state(), DetectorState::Monitoring);
+
+        // Wait past suppression (300s for Snooze, 900s for FP cooldown) with wake HR, then fall asleep genuinely.
+        let wait_end = recover_sec + if use_snooze { 360 } else { 960 };
+        let _ = push_calm_wake(&mut eng2, recover_sec + 1, wait_end, 68.0, true);
+        let (_, c2_sec) = push_sleep_until_state(
+            &mut eng2,
+            wait_end + 1,
+            wait_end + 1200,
+            68.0,
+            53.0,
+            true,
+            DetectorState::Confirmed,
+        );
+        let _ = push_sleep(&mut eng2, c2_sec + 1, c2_sec + 30, 56.0, 53.0, true);
+        let genuine_sleeping_ts = (c2_sec + 30) * 1000;
+        eng2.handle_event(EngineEvent::GraceOutcome(GraceOutcome {
+            ts_ms: genuine_sleeping_ts,
+            outcome: GraceResult::Expired,
+        }));
+        assert_eq!(eng2.state(), DetectorState::Sleeping);
+        let _ = push_sleep(&mut eng2, c2_sec + 31, c2_sec + 780, 54.0, 53.0, true);
+
+        let end_out =
+            eng2.force_close_session((c2_sec + 781) * 1000, SessionEndReason::StreamEnded);
+        let summary = extract_session_ended(&end_out);
+        assert_eq!(
+            summary.session_index, 1,
+            "recovery must stay in the same Monitoring Session"
+        );
+        assert_eq!(summary.sleeping_ts_ms, Some(genuine_sleeping_ts));
+        assert!(
+            summary
+                .candidate_ts_ms
+                .is_some_and(|t| t > recover_sec * 1000)
+        );
+        assert!(
+            summary
+                .confirmed_ts_ms
+                .is_some_and(|t| t > recover_sec * 1000)
+        );
+        assert!(
+            summary.post_trigger_sleep_sec >= 540,
+            "expected post_trigger_sleep_sec >= 540 (use_snooze={use_snooze}), got {} (state={:?})",
+            summary.post_trigger_sleep_sec,
+            eng2.state(),
+        );
+        if use_snooze {
+            assert_eq!(summary.snooze_count, 1);
+            assert_eq!(summary.fp_count, 0);
+            assert_eq!(summary.rapid_wake_fp_count, 0);
+        } else {
+            assert_eq!(summary.snooze_count, 0);
+            assert_eq!(summary.fp_count, 1);
+            assert_eq!(summary.rapid_wake_fp_count, 1);
+        }
+    }
+}

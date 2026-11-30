@@ -186,39 +186,85 @@ impl DaemonCore {
         }
     }
 
+    pub(crate) fn clear_post_trigger_sleep_state(&self) {
+        *self.sleep_triggered_at.lock().unwrap() = None;
+        *self.trigger_power_action.lock().unwrap() = PowerAction::None;
+    }
+
+    async fn recover_from_sleeping(
+        &self,
+        outcome: GraceResult,
+        err_msg: &'static str,
+    ) -> Result<(), ErrorPayload> {
+        let is_sleeping = {
+            let guard = self.inner.lock().expect("daemon state mutex poisoned");
+            guard.detector_state == DetectorState::Sleeping
+        };
+        if !is_sleeping {
+            return Err(ipc_err(error_codes::PRECONDITION_FAILED, err_msg));
+        }
+
+        let ts_ms = self.clock.now_utc().timestamp_millis();
+        let (tx, rx) = tokio::sync::oneshot::channel();
+        if self
+            .engine_ctrl_tx
+            .send(EngineControlEvent::RecoverFromSleeping {
+                outcome: GraceOutcome { ts_ms, outcome },
+                reply: tx,
+            })
+            .await
+            .is_err()
+        {
+            return Err(ipc_err(
+                error_codes::INTERNAL_ERROR,
+                "daemon engine loop is not running",
+            ));
+        }
+        rx.await.map_err(|_| {
+            ipc_err(
+                error_codes::INTERNAL_ERROR,
+                "engine loop dropped sleeping recovery reply",
+            )
+        })?
+    }
+
     pub async fn cancel_grace(&self) -> Result<(), ErrorPayload> {
         let tx = self.active_grace_tx.lock().unwrap().clone();
-        if let Some(sender) = tx {
-            let _ = sender.send(GraceControlCmd::Cancel).await;
-            Ok(())
-        } else {
-            Err(ipc_err(
-                error_codes::PRECONDITION_FAILED,
-                "no active grace period to cancel",
-            ))
+        if let Some(sender) = tx
+            && sender.send(GraceControlCmd::Cancel).await.is_ok()
+        {
+            return Ok(());
         }
+        self.recover_from_sleeping(
+            GraceResult::PostTriggerRapidWake,
+            "no active grace period or sleeping state to cancel",
+        )
+        .await
     }
 
     pub async fn snooze_grace(&self, duration_sec: Option<u32>) -> Result<u32, ErrorPayload> {
+        let default_sec = {
+            let guard = self.inner.lock().unwrap();
+            guard.loaded_config.config.actions.snooze_duration_min * 60
+        };
+        let eff = duration_sec.unwrap_or(default_sec);
         let tx = self.active_grace_tx.lock().unwrap().clone();
-        if let Some(sender) = tx {
-            let default_sec = {
-                let guard = self.inner.lock().unwrap();
-                guard.loaded_config.config.actions.snooze_duration_min * 60
-            };
-            let eff = duration_sec.unwrap_or(default_sec);
-            let _ = sender
+        if let Some(sender) = tx
+            && sender
                 .send(GraceControlCmd::Snooze {
                     duration_sec: Some(eff),
                 })
-                .await;
-            Ok(eff)
-        } else {
-            Err(ipc_err(
-                error_codes::PRECONDITION_FAILED,
-                "no active grace period to snooze",
-            ))
+                .await
+                .is_ok()
+        {
+            return Ok(eff);
         }
+        self.recover_from_sleeping(
+            GraceResult::Snoozed { duration_sec: eff },
+            "no active grace period or sleeping state to snooze",
+        )
+        .await?;
+        Ok(eff)
     }
 
     pub async fn signal_arousal_abort(&self) {

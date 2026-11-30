@@ -148,6 +148,10 @@ impl TuiApp {
             Tab::Dashboard => match key.code {
                 KeyCode::Char('d') => self.toggle_diagnostics(),
                 KeyCode::Char('p') if self.daemon_connected => self.open_pause_popover(),
+                KeyCode::Char('c') if self.can_recover_sleeping() => Some(TuiCommand::CancelGrace),
+                KeyCode::Char('s') if self.can_recover_sleeping() => {
+                    Some(TuiCommand::SnoozeGrace(None))
+                }
                 KeyCode::Char('e')
                     if self.daemon_connected && self.enrolled_wearables.is_empty() =>
                 {

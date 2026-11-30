@@ -688,6 +688,22 @@ impl TuiApp {
         Some(TuiCommand::SessionEnd)
     }
 
+    pub(crate) fn can_recover_sleeping(&self) -> bool {
+        self.daemon_connected
+            && self.grace_state.is_none()
+            && self.monitoring_state == MonitoringState::Sleeping
+    }
+
+    pub(crate) fn can_cancel_or_snooze(&self) -> bool {
+        self.daemon_connected && (self.grace_state.is_some() || self.can_recover_sleeping())
+    }
+
+    pub(crate) fn show_sleeping_recovery_banner(&self) -> bool {
+        self.can_recover_sleeping()
+            && self.active_tab == Tab::Dashboard
+            && self.op_feedback.is_none()
+    }
+
     pub fn render(&mut self, area: Rect, buf: &mut Buffer) {
         self.hit_map.clear();
 
@@ -701,8 +717,10 @@ impl TuiApp {
             return;
         }
 
-        let has_banner =
-            self.grace_state.is_some() || !self.daemon_connected || self.op_feedback.is_some();
+        let has_banner = self.grace_state.is_some()
+            || !self.daemon_connected
+            || self.op_feedback.is_some()
+            || self.show_sleeping_recovery_banner();
         let banner_height = u16::from(has_banner);
 
         let chunks = Layout::default()

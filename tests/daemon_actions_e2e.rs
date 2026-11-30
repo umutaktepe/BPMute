@@ -1163,3 +1163,395 @@ async fn test_rapid_wake_watch_cancelled_on_early_exit_from_sleeping() {
         assert!(!core_ref.is_rapid_wake_watch_active());
     }
 }
+
+#[tokio::test(start_paused = true)]
+async fn test_manual_sleeping_recovery_im_awake_and_snooze_ipc_cli_and_later_onset() {
+    use bpmute::ipc::IpcClientError;
+    use bpmute::sleep_engine::{StreamState, StreamStatus};
+    use common::daemon::{drive_daemon_to_sleeping, stream_wave_chunks};
+
+    async fn assert_cancel_snooze_precondition_failed(rpc: &mut IpcClient, state: &str) {
+        let err_c = rpc
+            .request("monitor.cancel_grace", json!({}))
+            .await
+            .unwrap_err();
+        assert!(
+            matches!(err_c, IpcClientError::Server { ref code, .. } if code == "PRECONDITION_FAILED"),
+            "monitor.cancel_grace in {state} must fail with PRECONDITION_FAILED"
+        );
+        let err_s = rpc
+            .request("monitor.snooze_grace", json!({}))
+            .await
+            .unwrap_err();
+        assert!(
+            matches!(err_s, IpcClientError::Server { ref code, .. } if code == "PRECONDITION_FAILED"),
+            "monitor.snooze_grace in {state} must fail with PRECONDITION_FAILED"
+        );
+    }
+
+    let default_desc = || WearableDescriptor {
+        mac: "AA:BB:CC:DD:EE:11".to_string(),
+        address_type: "public".to_string(),
+        alias: Some("Polar Strap".to_string()),
+        advertised_name: Some("Polar H10".to_string()),
+        supports_rr: true,
+        supports_contact: true,
+    };
+
+    let start_utc = Utc.with_ymd_and_hms(2026, 11, 19, 23, 0, 0).unwrap();
+
+    // 1. Preconditions in Idle, Warmup, Monitoring, and Candidate must fail with PRECONDITION_FAILED,
+    //    and Sleeping recovery via monitor.cancel_grace inside active Rapid Wake Window aborts watch.
+    {
+        let temp = TempDir::new().unwrap();
+        let exec = Arc::new(FakeActionExecutor::new());
+        exec.set_playing_players(&["org.mpris.MediaPlayer2.spotify"]);
+        let notifier = Arc::new(FakeNotifier::new());
+        let (source, wearable_tx) = TestWearableSource::new();
+        let (daemon, paths, _clock) = spawn_test_daemon(
+            &temp,
+            start_utc,
+            ActionsConfig {
+                pause_media: true,
+                power_action: PowerAction::None,
+                grace_period_sec: Some(10),
+                ..ActionsConfig::default()
+            },
+            ScheduleConfig::default(),
+            Arc::clone(&exec),
+            notifier,
+            Arc::new(source),
+        )
+        .await;
+
+        let mut rpc = IpcClient::connect(&paths.socket_path).await.unwrap();
+        assert_cancel_snooze_precondition_failed(&mut rpc, "Idle").await;
+
+        let mut sub = IpcClient::connect(&paths.socket_path).await.unwrap();
+        sub.request("daemon.subscribe", json!({})).await.unwrap();
+        let _snap = sub.next_event().await.unwrap();
+
+        let desc = default_desc();
+        let base_ts = start_utc.timestamp_millis();
+        // Warmup -> PRECONDITION_FAILED
+        wearable_tx
+            .send(WearableEvent::StreamState {
+                wearable: desc.clone(),
+                state: StreamState {
+                    ts_ms: base_ts,
+                    status: StreamStatus::Streaming,
+                },
+            })
+            .await
+            .unwrap();
+        for _ in 0..100 {
+            let ev = sub.next_event().await.unwrap();
+            if ev.event == "StateChanged" && ev.data["monitoring_state"] == "Warmup" {
+                break;
+            }
+        }
+        assert_eq!(
+            daemon.core().status().monitoring_state.to_string(),
+            "Warmup"
+        );
+        assert_cancel_snooze_precondition_failed(&mut rpc, "Warmup").await;
+
+        let ts_w =
+            common::daemon::complete_warmup_and_wait(&wearable_tx, &desc, &mut sub, base_ts).await;
+        tokio::time::advance(Duration::from_secs(500)).await;
+
+        // Monitoring -> PRECONDITION_FAILED
+        assert_cancel_snooze_precondition_failed(&mut rpc, "Monitoring").await;
+
+        // Enter Candidate -> PRECONDITION_FAILED
+        let mut ts = ts_w;
+        for step in 0..40 {
+            let start_bpm = (66.0 - (step as f64) * 0.4).max(55.0);
+            common::daemon::send_sleep_descent_stream(&wearable_tx, &desc, ts, 15, start_bpm, 54.0)
+                .await;
+            ts += 15_000;
+            tokio::time::advance(Duration::from_secs(15)).await;
+            let mut is_cand = false;
+            loop {
+                let ev = sub.next_event().await.unwrap();
+                if ev.event == "StateChanged" && ev.data["monitoring_state"] == "Candidate" {
+                    is_cand = true;
+                    break;
+                }
+                if ev.event == "EpochUpdate" {
+                    break;
+                }
+            }
+            if is_cand {
+                break;
+            }
+        }
+        assert_eq!(
+            daemon.core().status().monitoring_state.to_string(),
+            "Candidate"
+        );
+        assert_cancel_snooze_precondition_failed(&mut rpc, "Candidate").await;
+
+        // Complete Candidate -> Confirmed -> Sleeping (arms Rapid Wake Window watch).
+        ts = drive_daemon_to_sleeping(&wearable_tx, &desc, &mut sub, ts, 10).await;
+        assert_eq!(
+            daemon.core().status().monitoring_state.to_string(),
+            "Sleeping"
+        );
+        assert!(daemon.core().is_rapid_wake_watch_active());
+
+        // Cancel via IPC while in Sleeping -> Monitoring, watch aborted!
+        let resp = rpc
+            .request("monitor.cancel_grace", json!({}))
+            .await
+            .unwrap();
+        assert_eq!(resp["cancelled"], true);
+        assert_eq!(
+            daemon.core().status().monitoring_state.to_string(),
+            "Monitoring"
+        );
+        assert!(!daemon.core().is_rapid_wake_watch_active());
+
+        // Triggering MPRIS resume afterward must have no effect.
+        exec.trigger_mpris_resume();
+        let _ts = stream_wave_chunks(&wearable_tx, &desc, &mut sub, ts, 2, 68.0, 2.0).await;
+        assert_eq!(
+            daemon.core().status().monitoring_state.to_string(),
+            "Monitoring"
+        );
+
+        drop(wearable_tx);
+        for _ in 0..1_000 {
+            let ev = sub.next_event().await.unwrap();
+            if ev.event == "SessionClosed" {
+                break;
+            }
+        }
+        let list = rpc
+            .request("session.list", json!({ "limit": 5 }))
+            .await
+            .unwrap();
+        let sid = list["sessions"][0]["id"].as_str().unwrap();
+        let detail = rpc
+            .request("session.get", json!({ "id": sid }))
+            .await
+            .unwrap();
+        assert_eq!(detail["session"]["rapid_wake_fp_count"], 1);
+        assert_eq!(detail["session"]["grace_cancel_count"], 0);
+        daemon.shutdown().await;
+    }
+
+    // 2. Snooze from Sleeping AFTER 15-minute Rapid Wake Window expired -> zero FP, later genuine sleep onset.
+    {
+        let temp = TempDir::new().unwrap();
+        let exec = Arc::new(FakeActionExecutor::new());
+        let (daemon, paths, wearable_tx, mut sub, desc, ts) =
+            enter_sleeping_with_playing_media(&temp, start_utc, Arc::clone(&exec)).await;
+
+        // Stream 16 min (64 * 15s = 960s > 900s) of sleep HR so Rapid Wake Window expires.
+        let ts = stream_wave_chunks(&wearable_tx, &desc, &mut sub, ts, 64, 55.0, 1.0).await;
+        assert!(!daemon.core().is_rapid_wake_watch_active());
+        assert_eq!(
+            daemon.core().status().monitoring_state.to_string(),
+            "Sleeping"
+        );
+
+        // Invoke CLI `bpmute snooze 10m` while in Sleeping.
+        let env = MapEnv::new();
+        let mut stdout = Vec::new();
+        let mut stderr = Vec::new();
+        let code = execute_cli(
+            Cli {
+                config: Some(paths.config_file.clone()),
+                data_dir: Some(paths.data_dir.clone()),
+                socket: Some(paths.socket_path.clone()),
+                log_level: None,
+                log_format: None,
+                log_biometrics: false,
+                no_mouse: false,
+                ascii: false,
+                command: Some(Command::Snooze {
+                    duration: Some("10m".to_string()),
+                }),
+            },
+            &env,
+            &mut stdout,
+            &mut stderr,
+        )
+        .await;
+        assert_eq!(code, ExitCode::Success);
+        let out_str = String::from_utf8_lossy(&stdout);
+        assert!(out_str.contains("Snoozed sleep triggers for 10m"));
+        assert_eq!(
+            daemon.core().status().monitoring_state.to_string(),
+            "Monitoring"
+        );
+
+        // During 10m snooze (first 8 min = 32 chunks), sleep HR must stay suppressed in Monitoring.
+        let ts = stream_wave_chunks(&wearable_tx, &desc, &mut sub, ts, 32, 54.0, 0.5).await;
+        assert_eq!(
+            daemon.core().status().monitoring_state.to_string(),
+            "Monitoring"
+        );
+
+        // Wake HR for 3 min to cross past 10m snooze cleanly, then genuine sleep onset.
+        let ts = stream_wave_chunks(&wearable_tx, &desc, &mut sub, ts, 12, 68.0, 2.2).await;
+        let ts = drive_daemon_to_sleeping(&wearable_tx, &desc, &mut sub, ts, 10).await;
+        common::daemon::send_sleep_descent_stream(&wearable_tx, &desc, ts, 960, 54.0, 53.0).await;
+        let final_ts = ts + 960_000;
+        tokio::time::advance(Duration::from_secs(960)).await;
+        loop {
+            let ev = sub.next_event().await.unwrap();
+            if ev.event == "EpochUpdate"
+                && ev.data["epoch"]["ts_ms"]
+                    .as_i64()
+                    .is_some_and(|t| t >= final_ts - 20_000)
+            {
+                break;
+            }
+        }
+
+        drop(wearable_tx);
+        let mut closed_detail = None;
+        for _ in 0..10_000 {
+            let ev = sub.next_event().await.unwrap();
+            if ev.event == "SessionClosed" {
+                closed_detail = Some(ev.data["session"].clone());
+                break;
+            }
+        }
+        let detail = closed_detail.expect("SessionClosed");
+        assert_eq!(detail["session"]["snooze_count"], 1);
+        assert_eq!(detail["session"]["rapid_wake_fp_count"], 0);
+        assert_eq!(detail["session"]["grace_cancel_count"], 0);
+        assert!(detail["session"]["sleeping_ts_ms"].as_i64().is_some());
+
+        let mut rpc = IpcClient::connect(&paths.socket_path).await.unwrap();
+        let cal = rpc.request("calibration.status", json!({})).await.unwrap();
+        assert_eq!(
+            cal["tau_p_sleep_offset"], 0.0,
+            "Snooze must carry zero FP calibration penalty"
+        );
+        assert_eq!(cal["dwell_adjust_sec"], 0);
+        assert_eq!(cal["valid_sessions"], 1);
+        daemon.shutdown().await;
+    }
+
+    // 3. CLI `bpmute cancel` in Sleeping AFTER 15-minute Rapid Wake Window expired -> FP penalty + later onset.
+    {
+        let temp = TempDir::new().unwrap();
+        let exec = Arc::new(FakeActionExecutor::new());
+        let (daemon, paths, wearable_tx, mut sub, desc, ts) =
+            enter_sleeping_with_playing_media(&temp, start_utc, Arc::clone(&exec)).await;
+
+        let ts = stream_wave_chunks(&wearable_tx, &desc, &mut sub, ts, 64, 55.0, 1.0).await;
+        assert_eq!(
+            daemon.core().status().monitoring_state.to_string(),
+            "Sleeping"
+        );
+
+        let env = MapEnv::new();
+        let mut stdout = Vec::new();
+        let mut stderr = Vec::new();
+        let code = execute_cli(
+            Cli {
+                config: Some(paths.config_file.clone()),
+                data_dir: Some(paths.data_dir.clone()),
+                socket: Some(paths.socket_path.clone()),
+                log_level: None,
+                log_format: None,
+                log_biometrics: false,
+                no_mouse: false,
+                ascii: false,
+                command: Some(Command::Cancel),
+            },
+            &env,
+            &mut stdout,
+            &mut stderr,
+        )
+        .await;
+        assert_eq!(code, ExitCode::Success);
+        assert_eq!(
+            daemon.core().status().monitoring_state.to_string(),
+            "Monitoring"
+        );
+
+        // Wait past 15-min FP cooldown with wake HR, then fall asleep genuinely in the same session.
+        let ts = stream_wave_chunks(&wearable_tx, &desc, &mut sub, ts, 62, 68.0, 2.2).await;
+        let ts = drive_daemon_to_sleeping(&wearable_tx, &desc, &mut sub, ts, 10).await;
+        let _ts = stream_wave_chunks(&wearable_tx, &desc, &mut sub, ts, 40, 54.0, 0.5).await;
+
+        drop(wearable_tx);
+        let mut closed_detail = None;
+        for _ in 0..10_000 {
+            let ev = sub.next_event().await.unwrap();
+            if ev.event == "SessionClosed" {
+                closed_detail = Some(ev.data["session"].clone());
+                break;
+            }
+        }
+        let detail = closed_detail.expect("SessionClosed");
+        assert_eq!(detail["session"]["rapid_wake_fp_count"], 1);
+        assert!(detail["session"]["sleeping_ts_ms"].as_i64().is_some());
+
+        let mut rpc = IpcClient::connect(&paths.socket_path).await.unwrap();
+        let cal = rpc.request("calibration.status", json!({})).await.unwrap();
+        assert!(
+            cal["tau_p_sleep_offset"].as_f64().unwrap() > 0.0,
+            "I'm Awake FP from Sleeping must tighten tau_p_sleep_offset"
+        );
+        daemon.shutdown().await;
+    }
+
+    // 4. Standby -> PRECONDITION_FAILED.
+    {
+        let temp = TempDir::new().unwrap();
+        let noon_utc = Utc.with_ymd_and_hms(2026, 11, 19, 12, 0, 0).unwrap();
+        let exec = Arc::new(FakeActionExecutor::new());
+        let notifier = Arc::new(FakeNotifier::new());
+        let (source, wearable_tx) = TestWearableSource::new();
+        let schedule_cfg = ScheduleConfig {
+            active_hours_enabled: true,
+            start: "23:00".parse().unwrap(),
+            end: "07:00".parse().unwrap(),
+        };
+        let (daemon, paths, _) = spawn_test_daemon(
+            &temp,
+            noon_utc,
+            ActionsConfig::default(),
+            schedule_cfg,
+            exec,
+            notifier,
+            Arc::new(source),
+        )
+        .await;
+        let mut sub = IpcClient::connect(&paths.socket_path).await.unwrap();
+        sub.request("daemon.subscribe", json!({})).await.unwrap();
+        let _snap = sub.next_event().await.unwrap();
+
+        let desc = default_desc();
+        wearable_tx
+            .send(WearableEvent::StreamState {
+                wearable: desc,
+                state: StreamState {
+                    ts_ms: noon_utc.timestamp_millis(),
+                    status: StreamStatus::Streaming,
+                },
+            })
+            .await
+            .unwrap();
+        for _ in 0..100 {
+            let ev = sub.next_event().await.unwrap();
+            if ev.event == "StateChanged" && ev.data["monitoring_state"] == "Standby" {
+                break;
+            }
+        }
+        assert_eq!(
+            daemon.core().status().monitoring_state.to_string(),
+            "Standby"
+        );
+        let mut rpc = IpcClient::connect(&paths.socket_path).await.unwrap();
+        assert_cancel_snooze_precondition_failed(&mut rpc, "Standby").await;
+        daemon.shutdown().await;
+    }
+}

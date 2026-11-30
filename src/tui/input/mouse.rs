@@ -13,7 +13,7 @@ impl TuiApp {
                 match self.hit_map.click_at(mouse.column, mouse.row)? {
                     ClickTarget::SelectTab(tab) => self.switch_tab(tab),
                     ClickTarget::CancelGrace | ClickTarget::SnoozeGrace
-                        if !self.daemon_connected || self.grace_state.is_none() =>
+                        if !self.can_cancel_or_snooze() =>
                     {
                         None
                     }

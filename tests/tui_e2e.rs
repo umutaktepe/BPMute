@@ -4746,3 +4746,297 @@ async fn test_real_socket_tui_bridge_post_sleep_standby_session_ended_e2e() {
     let _ = bridge_task.await;
     daemon.shutdown().await;
 }
+
+#[test]
+fn test_sleeping_dashboard_actions_keyboard_mouse_ascii_and_viewports() {
+    let mut status = common::tui::make_daemon_status(ScheduleConfig::default());
+    status.monitoring_state = MonitoringState::Sleeping;
+
+    let mut app = TuiApp::new(false, false, false);
+    app.handle_event(TuiEvent::ipc(IpcEvent::Connected(status)));
+    app.enrolled_wearables = vec![make_wearable(
+        "w-1",
+        "AA:BB:CC:DD:EE:11",
+        Some("Polar H10"),
+        StreamStatus::Streaming,
+        Some(85),
+        Some("Chest"),
+    )];
+    app.latest_bpm = Some(55.0);
+    app.latest_p_sleep = Some(0.95);
+
+    for (w, h, ascii, no_color) in [
+        (60, 18, false, false),
+        (80, 24, false, false),
+        (104, 30, false, false),
+        (80, 24, true, true),
+        (60, 18, true, false),
+    ] {
+        app.theme = Theme::new(no_color, ascii);
+        let mut terminal = Terminal::new(TestBackend::new(w, h)).unwrap();
+        terminal
+            .draw(|f| app.render(f.area(), f.buffer_mut()))
+            .unwrap();
+        let buf = terminal.backend().buffer();
+        let out = buffer_to_string(buf);
+        assert!(
+            out.contains("SLEEPING"),
+            "Sleeping banner missing at {w}x{h} (ascii={ascii}):\n{out}"
+        );
+        let (awake_col, awake_row) = find_text_coords_in_row(buf, 1, "[c] I'm Awake (FP)")
+            .unwrap_or_else(|| panic!("missing [c] I'm Awake (FP) on row 1 at {w}x{h}:\n{out}"));
+        let (snooze_col, snooze_row) = find_text_coords_in_row(buf, 1, "[s] Snooze")
+            .unwrap_or_else(|| panic!("missing [s] Snooze on row 1 at {w}x{h}:\n{out}"));
+        if ascii {
+            assert!(
+                out.is_ascii(),
+                "ASCII mode at {w}x{h} leaked non-ASCII characters:\n{out}"
+            );
+        }
+
+        assert_eq!(
+            app.handle_event(mouse_left_click(awake_col + 2, awake_row)),
+            Some(TuiCommand::CancelGrace),
+            "clicking [c] I'm Awake (FP) at {w}x{h} must dispatch CancelGrace"
+        );
+        assert_eq!(
+            app.handle_event(mouse_left_click(snooze_col + 2, snooze_row)),
+            Some(TuiCommand::SnoozeGrace(None)),
+            "clicking [s] Snooze at {w}x{h} must dispatch SnoozeGrace"
+        );
+    }
+
+    // Footer on Dashboard also exposes clickable Sleeping actions
+    app.theme = Theme::new(false, false);
+    let mut term_80 = Terminal::new(TestBackend::new(80, 24)).unwrap();
+    term_80
+        .draw(|f| app.render(f.area(), f.buffer_mut()))
+        .unwrap();
+    let buf_80 = term_80.backend().buffer();
+    let (fc_col, fc_row) = find_footer_coords(buf_80, "[c] I'm Awake").unwrap();
+    let (fs_col, fs_row) = find_footer_coords(buf_80, "[s] Snooze").unwrap();
+    assert_eq!(
+        app.handle_event(mouse_left_click(fc_col + 1, fc_row)),
+        Some(TuiCommand::CancelGrace)
+    );
+    assert_eq!(
+        app.handle_event(mouse_left_click(fs_col + 1, fs_row)),
+        Some(TuiCommand::SnoozeGrace(None))
+    );
+
+    // Keyboard 'c' and 's' on Dashboard dispatch CancelGrace and SnoozeGrace
+    assert_eq!(
+        app.handle_event(TuiEvent::Key(key(KeyCode::Char('c')))),
+        Some(TuiCommand::CancelGrace)
+    );
+    assert_eq!(
+        app.handle_event(TuiEvent::Key(key(KeyCode::Char('s')))),
+        Some(TuiCommand::SnoozeGrace(None))
+    );
+
+    // On Wearables tab while Sleeping, 'c' must remain Reconnect (no conflict!)
+    app.active_tab = Tab::Wearables;
+    assert_eq!(
+        app.handle_event(TuiEvent::Key(key(KeyCode::Char('c')))),
+        Some(TuiCommand::WearableConnect {
+            id: "w-1".to_string()
+        })
+    );
+    assert_eq!(
+        app.handle_event(TuiEvent::Key(key(KeyCode::Char('s')))),
+        None
+    );
+
+    // Offline daemon must not expose Sleeping recovery controls
+    app.active_tab = Tab::Dashboard;
+    app.daemon_connected = false;
+    assert_eq!(
+        app.handle_event(TuiEvent::Key(key(KeyCode::Char('c')))),
+        None
+    );
+    assert_eq!(
+        app.handle_event(TuiEvent::Key(key(KeyCode::Char('s')))),
+        None
+    );
+}
+
+#[tokio::test(start_paused = true)]
+async fn test_real_socket_sleeping_recovery_im_awake_and_snooze_tui_e2e() {
+    use bpmute::daemon::{WearableDescriptor, WearableEvent};
+    use bpmute::sleep_engine::{StreamState, StreamStatus};
+
+    let temp = TempDir::new().unwrap();
+    let (paths, env) = make_test_paths(&temp);
+
+    let executor = Arc::new(FakeActionExecutor::new());
+    executor.set_playing_players(&["org.mpris.MediaPlayer2.mpv"]);
+
+    let cli_overrides = CliOverrides::default();
+    let mut loaded = LoadedConfig::load(&paths.config_file, &env, &cli_overrides).unwrap();
+    loaded.config.actions = ActionsConfig {
+        pause_media: true,
+        power_action: PowerAction::None,
+        grace_period_sec: Some(10),
+        snooze_duration_min: 10,
+        ..ActionsConfig::default()
+    };
+
+    let t0_dt = chrono::TimeZone::with_ymd_and_hms(&Utc, 2026, 11, 19, 23, 0, 0).unwrap();
+    let t0 = t0_dt.timestamp_millis();
+    let clock = Arc::new(VirtualClock::starting_at(t0_dt));
+    let (source, w_tx) = common::daemon::TestWearableSource::new();
+    let daemon = DaemonHandle::spawn(
+        DaemonOptions::for_testing(paths.clone(), loaded, Arc::new(env), clock)
+            .with_wearable_source(Arc::new(source))
+            .with_action_executor(executor),
+    )
+    .await
+    .unwrap();
+
+    let desc = WearableDescriptor {
+        mac: "AA:BB:CC:DD:EE:11".to_string(),
+        address_type: "public".to_string(),
+        alias: Some("Polar H10".to_string()),
+        advertised_name: Some("Polar H10".to_string()),
+        supports_rr: true,
+        supports_contact: true,
+    };
+    daemon
+        .core()
+        .persistence
+        .upsert_wearable(desc.clone(), t0)
+        .await
+        .unwrap();
+
+    let (mut app, mut event_rx, cmd_tx, shutdown_tx, bridge_task) =
+        spawn_tui_bridge_session_with_cmds(&paths.socket_path);
+    wait_for_app_state_with_cmds(&mut app, &mut event_rx, Some(&cmd_tx), |a| {
+        a.daemon_connected
+    })
+    .await;
+
+    w_tx.send(WearableEvent::StreamState {
+        wearable: desc.clone(),
+        state: StreamState {
+            ts_ms: t0,
+            status: StreamStatus::Streaming,
+        },
+    })
+    .await
+    .unwrap();
+
+    // Warmup (500s) + sleep descent (700s) -> Sleeping
+    common::daemon::send_synthetic_wave_stream(
+        &w_tx,
+        &desc,
+        common::daemon::SyntheticStreamParams::warmup(t0 + 1000),
+    )
+    .await;
+    tokio::time::advance(std::time::Duration::from_secs(500)).await;
+
+    common::daemon::send_sleep_descent_stream(&w_tx, &desc, t0 + 501 * 1000, 700, 68.0, 55.0).await;
+    tokio::time::advance(std::time::Duration::from_secs(700)).await;
+
+    wait_for_app_state_with_budget(&mut app, &mut event_rx, Some(&cmd_tx), 5000, |a| {
+        a.monitoring_state == MonitoringState::Sleeping && a.grace_state.is_none()
+    })
+    .await;
+
+    // Advance past 15-min Rapid Wake Window (960s) with sleep HR
+    common::daemon::send_sleep_descent_stream(&w_tx, &desc, t0 + 1201 * 1000, 960, 55.0, 54.0)
+        .await;
+    tokio::time::advance(std::time::Duration::from_secs(960)).await;
+    tokio::task::yield_now().await;
+
+    // 1. Click [s] Snooze on the Dashboard banner over real socket
+    let mut terminal = Terminal::new(TestBackend::new(80, 24)).unwrap();
+    terminal
+        .draw(|f| app.render(f.area(), f.buffer_mut()))
+        .unwrap();
+    let buf = terminal.backend().buffer().clone();
+    assert!(find_text_coords_in_row(&buf, 1, "[c] I'm Awake (FP)").is_some());
+    let (s_col, s_row) = find_text_coords_in_row(&buf, 1, "[s] Snooze").unwrap();
+    let snooze_cmd = app
+        .handle_event(mouse_left_click(s_col + 1, s_row))
+        .unwrap();
+    cmd_tx.send(snooze_cmd).await.unwrap();
+
+    wait_for_app_state_with_budget(&mut app, &mut event_rx, Some(&cmd_tx), 5000, |a| {
+        a.monitoring_state == MonitoringState::Monitoring
+    })
+    .await;
+
+    // Verify banner disappears once back in Monitoring
+    terminal
+        .draw(|f| app.render(f.area(), f.buffer_mut()))
+        .unwrap();
+    let out_after_snooze = buffer_to_string(terminal.backend().buffer());
+    assert!(!out_after_snooze.contains("[c] I'm Awake (FP)"));
+
+    // 2. Wait past 10m snooze with wake HR, re-enter Sleeping, then press 'c' (I'm Awake FP)
+    common::daemon::send_synthetic_wave_stream(
+        &w_tx,
+        &desc,
+        common::daemon::SyntheticStreamParams {
+            start_ts_ms: t0 + 2161 * 1000,
+            count_sec: 700,
+            base_bpm: 68.0,
+            bpm_amplitude: 2.2,
+            contact: ContactStatus::Contact,
+        },
+    )
+    .await;
+    tokio::time::advance(std::time::Duration::from_secs(700)).await;
+
+    common::daemon::send_sleep_descent_stream(&w_tx, &desc, t0 + 2861 * 1000, 700, 68.0, 54.0)
+        .await;
+    tokio::time::advance(std::time::Duration::from_secs(700)).await;
+
+    wait_for_app_state_with_budget(&mut app, &mut event_rx, Some(&cmd_tx), 5000, |a| {
+        a.monitoring_state == MonitoringState::Sleeping && a.grace_state.is_none()
+    })
+    .await;
+
+    let awake_cmd = app
+        .handle_event(TuiEvent::Key(key(KeyCode::Char('c'))))
+        .unwrap();
+    assert_eq!(awake_cmd, TuiCommand::CancelGrace);
+    cmd_tx.send(awake_cmd).await.unwrap();
+
+    wait_for_app_state_with_budget(&mut app, &mut event_rx, Some(&cmd_tx), 5000, |a| {
+        a.monitoring_state == MonitoringState::Monitoring
+    })
+    .await;
+
+    // Close session and verify persisted counts
+    drop(w_tx);
+    let mut rpc = IpcClient::connect(&paths.socket_path).await.unwrap();
+    let mut verified_closed = false;
+    for _ in 0..50 {
+        let list = rpc
+            .request("session.list", serde_json::json!({}))
+            .await
+            .unwrap();
+        if list["total_count"] == 1 && list["sessions"][0]["status"] == "closed" {
+            let sid = list["sessions"][0]["id"].as_str().unwrap();
+            let detail = rpc
+                .request("session.get", serde_json::json!({ "id": sid }))
+                .await
+                .unwrap();
+            assert_eq!(detail["session"]["snooze_count"], 1);
+            assert_eq!(detail["session"]["rapid_wake_fp_count"], 1);
+            verified_closed = true;
+            break;
+        }
+        tokio::time::advance(std::time::Duration::from_secs(5)).await;
+        tokio::task::yield_now().await;
+    }
+    assert!(
+        verified_closed,
+        "session must close and persist recovery counts"
+    );
+
+    let _ = shutdown_tx.send(true);
+    let _ = bridge_task.await;
+    daemon.shutdown().await;
+}

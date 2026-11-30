@@ -70,9 +70,9 @@ pub enum Command {
     },
     /// Resume Sleep Action Pipeline triggers after a pause.
     Resume,
-    /// Cancel an active Grace Period countdown ("Cancel (I'm Awake)").
+    /// Cancel an active Grace Period countdown or recover from Sleeping ("I'm Awake" false-positive).
     Cancel,
-    /// Snooze sleep triggers during an active Grace Period without calibration penalty.
+    /// Snooze sleep triggers during an active Grace Period or Sleeping without calibration penalty.
     Snooze {
         /// Optional snooze duration (e.g. `30m`, `1h`); defaults to configured snooze duration.
         duration: Option<String>,

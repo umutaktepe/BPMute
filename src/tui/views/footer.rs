@@ -202,6 +202,9 @@ pub(crate) fn render_footer(app: &TuiApp, area: Rect, buf: &mut Buffer, hit_map:
                     if connected && app.grace_state.is_some() {
                         writer.push_action("[c]", " Cancel", true, ClickTarget::CancelGrace);
                         writer.push_action("[s]", " Snooze", true, ClickTarget::SnoozeGrace);
+                    } else if app.can_recover_sleeping() {
+                        writer.push_action("[c]", " I'm Awake", true, ClickTarget::CancelGrace);
+                        writer.push_action("[s]", " Snooze", true, ClickTarget::SnoozeGrace);
                     }
                     if connected && app.has_persistent_shift_alert() {
                         writer.push_action("[a]", " Accept Shift", true, ClickTarget::AcceptShift);

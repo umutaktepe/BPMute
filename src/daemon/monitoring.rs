@@ -283,6 +283,31 @@ impl MonitoringContext {
                 let outputs = self.engine.handle_event(EngineEvent::GraceOutcome(gr));
                 self.process_outputs(&wearable_id, outputs).await;
             }
+            EngineControlEvent::RecoverFromSleeping { mut outcome, reply } => {
+                let res = if self.engine.state() == DetectorState::Sleeping {
+                    if let Some(wearable_id) = self.active_wearable_id.clone() {
+                        let ts_ms = outcome
+                            .ts_ms
+                            .max(self.last_event_ts_ms.unwrap_or(outcome.ts_ms));
+                        outcome.ts_ms = ts_ms;
+                        self.last_event_ts_ms = Some(ts_ms);
+                        let outputs = self.engine.handle_event(EngineEvent::GraceOutcome(outcome));
+                        self.process_outputs(&wearable_id, outputs).await;
+                        Ok(())
+                    } else {
+                        Err(ipc_err(
+                            error_codes::PRECONDITION_FAILED,
+                            "no active wearable session in sleeping state",
+                        ))
+                    }
+                } else {
+                    Err(ipc_err(
+                        error_codes::PRECONDITION_FAILED,
+                        "no active grace period or sleeping state",
+                    ))
+                };
+                let _ = reply.send(res);
+            }
             EngineControlEvent::HardWipe { wipe_all, reply } => {
                 self.abort_active_session(wipe_all);
                 let _ = reply.send(());
@@ -519,6 +544,9 @@ impl MonitoringContext {
                 } => {
                     if from == DetectorState::Sleeping && to != DetectorState::Sleeping {
                         self.core.cancel_rapid_wake_watch();
+                    }
+                    if from == DetectorState::Sleeping && to == DetectorState::Monitoring {
+                        self.core.clear_post_trigger_sleep_state();
                     }
                     self.core.sync_detector_and_deadline(
                         to,

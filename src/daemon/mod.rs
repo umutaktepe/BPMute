@@ -48,6 +48,10 @@ pub enum DaemonError {
 
 pub enum EngineControlEvent {
     GraceOutcome(GraceOutcome),
+    RecoverFromSleeping {
+        outcome: GraceOutcome,
+        reply: oneshot::Sender<Result<(), ErrorPayload>>,
+    },
     HardWipe {
         wipe_all: bool,
         reply: oneshot::Sender<()>,
