@@ -129,7 +129,7 @@ pub trait ActionExecutor: Send + Sync {
         action: PowerAction,
     ) -> BoxFuture<'a, Result<PowerActionResult, ActionError>>;
 
-    /// Monitors paused players for up to 5 minutes (300s).
+    /// Monitors paused players for up to 15 minutes (900 s).
     /// Returns `true` if any player transitions from `"Paused"` or `"Stopped"` back to
     /// `PlaybackStatus == "Playing"`, or `false` on clean completion / timeout.
     fn watch_mpris_resume<'a>(&'a self, paused_players: &'a [String]) -> BoxFuture<'a, bool>;

@@ -907,3 +907,259 @@ async fn test_silent_pause_media_zero_players_calibration_session_e2e() {
     assert!(detail.session.sleep_mu_hr.is_some());
     assert_eq!(cal.valid_sessions, 1);
 }
+
+async fn enter_sleeping_with_playing_media(
+    temp: &TempDir,
+    start_utc: DateTime<Utc>,
+    executor: Arc<FakeActionExecutor>,
+) -> (
+    DaemonHandle,
+    ResolvedPaths,
+    mpsc::Sender<WearableEvent>,
+    IpcClient,
+    WearableDescriptor,
+    i64,
+) {
+    use common::daemon::{complete_warmup_and_wait, drive_daemon_to_sleeping};
+
+    executor.set_playing_players(&["org.mpris.MediaPlayer2.spotify"]);
+    let notifier = Arc::new(FakeNotifier::new());
+    let (source, wearable_tx) = TestWearableSource::new();
+    let (daemon, paths, _) = spawn_test_daemon(
+        temp,
+        start_utc,
+        ActionsConfig {
+            pause_media: true,
+            power_action: PowerAction::None,
+            grace_period_sec: Some(10),
+            ..ActionsConfig::default()
+        },
+        ScheduleConfig::default(),
+        executor,
+        notifier,
+        Arc::new(source),
+    )
+    .await;
+
+    let mut sub = IpcClient::connect(&paths.socket_path).await.unwrap();
+    sub.request("daemon.subscribe", json!({})).await.unwrap();
+    let _snap = sub.next_event().await.unwrap();
+
+    let desc = WearableDescriptor {
+        mac: "AA:BB:CC:DD:EE:11".to_string(),
+        address_type: "public".to_string(),
+        alias: Some("Polar Strap".to_string()),
+        advertised_name: Some("Polar H10".to_string()),
+        supports_rr: true,
+        supports_contact: true,
+    };
+    let base_ts = start_utc.timestamp_millis();
+    let ts_w = complete_warmup_and_wait(&wearable_tx, &desc, &mut sub, base_ts).await;
+    tokio::time::advance(Duration::from_secs(500)).await;
+    let ts = drive_daemon_to_sleeping(&wearable_tx, &desc, &mut sub, ts_w, 10).await;
+
+    (daemon, paths, wearable_tx, sub, desc, ts)
+}
+
+#[tokio::test(start_paused = true)]
+async fn test_rapid_wake_window_15m_mpris_resume_and_post_window_ignore() {
+    use common::daemon::stream_wave_chunks;
+
+    let start_utc = Utc.with_ymd_and_hms(2026, 11, 19, 23, 0, 0).unwrap();
+
+    // 1. Inside 15-min Rapid Wake Window (at 885 s < 900 s), MPRIS resume triggers FP.
+    let temp1 = TempDir::new().unwrap();
+    let exec1 = Arc::new(FakeActionExecutor::new());
+    let (daemon1, paths1, wearable_tx1, mut sub1, desc, ts1) =
+        enter_sleeping_with_playing_media(&temp1, start_utc, Arc::clone(&exec1)).await;
+
+    let _ts1 = stream_wave_chunks(&wearable_tx1, &desc, &mut sub1, ts1, 59, 55.0, 1.5).await;
+    assert_eq!(
+        daemon1.core().status().monitoring_state.to_string(),
+        "Sleeping"
+    );
+
+    exec1.trigger_mpris_resume();
+    let mut reverted = false;
+    for _ in 0..10_000 {
+        let ev = sub1.next_event().await.unwrap();
+        if ev.event == "StateChanged" && ev.data["monitoring_state"] == "Monitoring" {
+            reverted = true;
+            break;
+        }
+    }
+    assert!(
+        reverted,
+        "MPRIS resume at 885 s inside 15-min Rapid Wake Window must revert Sleeping -> Monitoring"
+    );
+
+    drop(wearable_tx1);
+    for _ in 0..1_000 {
+        let ev = sub1.next_event().await.unwrap();
+        if ev.event == "CalibrationUpdated" {
+            break;
+        }
+    }
+    daemon1.shutdown().await;
+    let (detail1, cal1) = load_single_session_and_cal(&paths1);
+    assert_eq!(detail1.session.rapid_wake_fp_count, 1);
+    assert!(cal1.tau_p_sleep_offset > 0.0);
+
+    // 2. At exact 900s boundary (60 * 15s = 900s), MPRIS resume no longer triggers FP.
+    let temp2 = TempDir::new().unwrap();
+    let exec2 = Arc::new(FakeActionExecutor::new());
+    let (daemon2, paths2, wearable_tx2, mut sub2, desc2, ts2) =
+        enter_sleeping_with_playing_media(&temp2, start_utc, Arc::clone(&exec2)).await;
+
+    let _ts2 = stream_wave_chunks(&wearable_tx2, &desc2, &mut sub2, ts2, 60, 55.0, 1.5).await;
+    exec2.trigger_mpris_resume();
+    for _ in 0..4 {
+        tokio::task::yield_now().await;
+    }
+    let mut rpc2 = IpcClient::connect(&paths2.socket_path).await.unwrap();
+    let st2 = rpc2.request("daemon.status", json!({})).await.unwrap();
+    assert_eq!(
+        st2["monitoring_state"], "Sleeping",
+        "MPRIS resume at >= 900 s Rapid Wake Window boundary must not revert Sleeping"
+    );
+
+    drop(wearable_tx2);
+    for _ in 0..1_000 {
+        let ev = sub2.next_event().await.unwrap();
+        if ev.event == "CalibrationUpdated" {
+            break;
+        }
+    }
+    daemon2.shutdown().await;
+    let (detail2, cal2) = load_single_session_and_cal(&paths2);
+    assert_eq!(detail2.session.rapid_wake_fp_count, 0);
+    assert_eq!(cal2.tau_p_sleep_offset, 0.0);
+}
+
+#[tokio::test(start_paused = true)]
+async fn test_rapid_wake_watch_cancelled_on_early_exit_from_sleeping() {
+    use bpmute::sleep_engine::{ContactStatus, HrPacket, StreamState, StreamStatus};
+    let start_utc = Utc.with_ymd_and_hms(2026, 11, 19, 23, 0, 0).unwrap();
+
+    // 1. Manual closure (session.end while in SignalLost) cancels active Rapid Wake Window watch.
+    {
+        let temp = TempDir::new().unwrap();
+        let exec = Arc::new(FakeActionExecutor::new());
+        let (daemon, paths, wearable_tx, mut sub, desc, ts) =
+            enter_sleeping_with_playing_media(&temp, start_utc, Arc::clone(&exec)).await;
+        assert!(daemon.core().is_rapid_wake_watch_active());
+
+        wearable_tx
+            .send(WearableEvent::StreamState {
+                wearable: desc.clone(),
+                state: StreamState {
+                    ts_ms: ts + 1_000,
+                    status: StreamStatus::SignalLost,
+                },
+            })
+            .await
+            .unwrap();
+        for _ in 0..1_000 {
+            let ev = sub.next_event().await.unwrap();
+            if ev.event == "StateChanged" && !ev.data["session_close_deadline_ms"].is_null() {
+                break;
+            }
+        }
+
+        let mut rpc = IpcClient::connect(&paths.socket_path).await.unwrap();
+        let end_resp = rpc.request("session.end", json!({})).await.unwrap();
+        assert_eq!(end_resp["session"]["end_reason"], "manual_close");
+        assert!(!daemon.core().is_rapid_wake_watch_active());
+
+        exec.trigger_mpris_resume();
+        for _ in 0..4 {
+            tokio::task::yield_now().await;
+        }
+        let st = rpc.request("daemon.status", json!({})).await.unwrap();
+        assert_eq!(st["monitoring_state"], "Idle");
+        daemon.shutdown().await;
+    }
+
+    // 2. Wearable disconnect (GapExceeded) cancels active Rapid Wake Window watch.
+    {
+        let temp = TempDir::new().unwrap();
+        let exec = Arc::new(FakeActionExecutor::new());
+        let (daemon, paths, wearable_tx, mut sub, _desc, _ts) =
+            enter_sleeping_with_playing_media(&temp, start_utc, Arc::clone(&exec)).await;
+        assert!(daemon.core().is_rapid_wake_watch_active());
+
+        drop(wearable_tx);
+        for _ in 0..1_000 {
+            let ev = sub.next_event().await.unwrap();
+            if ev.event == "SessionClosed" {
+                break;
+            }
+        }
+        assert!(!daemon.core().is_rapid_wake_watch_active());
+        exec.trigger_mpris_resume();
+        for _ in 0..4 {
+            tokio::task::yield_now().await;
+        }
+        let mut rpc = IpcClient::connect(&paths.socket_path).await.unwrap();
+        let st = rpc.request("daemon.status", json!({})).await.unwrap();
+        assert_eq!(st["monitoring_state"], "Idle");
+        daemon.shutdown().await;
+    }
+
+    // 3. Wearable switch cancels active Rapid Wake Window watch.
+    {
+        let temp = TempDir::new().unwrap();
+        let exec = Arc::new(FakeActionExecutor::new());
+        let (daemon, paths, wearable_tx, mut sub, _desc, ts) =
+            enter_sleeping_with_playing_media(&temp, start_utc, Arc::clone(&exec)).await;
+        assert!(daemon.core().is_rapid_wake_watch_active());
+
+        let other_desc = WearableDescriptor {
+            mac: "11:22:33:44:55:66".to_string(),
+            address_type: "public".to_string(),
+            alias: Some("Other Strap".to_string()),
+            advertised_name: Some("Other H10".to_string()),
+            supports_rr: true,
+            supports_contact: true,
+        };
+        wearable_tx
+            .send(WearableEvent::HrPacket {
+                wearable: other_desc,
+                packet: HrPacket {
+                    ts_ms: ts + 1_000,
+                    bpm: 70.0,
+                    rr_ms: vec![857.0],
+                    contact_status: ContactStatus::Contact,
+                },
+            })
+            .await
+            .unwrap();
+        for _ in 0..1_000 {
+            let ev = sub.next_event().await.unwrap();
+            if ev.event == "SessionClosed" {
+                break;
+            }
+        }
+        assert!(!daemon.core().is_rapid_wake_watch_active());
+        exec.trigger_mpris_resume();
+        for _ in 0..4 {
+            tokio::task::yield_now().await;
+        }
+        let mut rpc = IpcClient::connect(&paths.socket_path).await.unwrap();
+        let st = rpc.request("daemon.status", json!({})).await.unwrap();
+        assert_ne!(st["monitoring_state"], "Sleeping");
+        daemon.shutdown().await;
+    }
+
+    // 4. Daemon shutdown cancels active Rapid Wake Window watch cleanly.
+    {
+        let temp = TempDir::new().unwrap();
+        let exec = Arc::new(FakeActionExecutor::new());
+        let (daemon, _paths, _wearable_tx, _sub, _desc, _ts) =
+            enter_sleeping_with_playing_media(&temp, start_utc, Arc::clone(&exec)).await;
+        assert!(daemon.core().is_rapid_wake_watch_active());
+        let core_ref = Arc::clone(daemon.core());
+        daemon.shutdown().await;
+        assert!(!core_ref.is_rapid_wake_watch_active());
+    }
+}

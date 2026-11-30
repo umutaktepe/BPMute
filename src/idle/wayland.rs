@@ -5,7 +5,7 @@ use std::time::Duration;
 
 use tokio::io::Interest;
 use tokio::net::UnixStream as TokioUnixStream;
-use tokio::sync::broadcast;
+use tokio::sync::{broadcast, watch};
 use tokio::task::JoinHandle;
 use tokio::time::Instant;
 use wayland_client::backend::WaylandError;
@@ -184,6 +184,7 @@ impl Dispatch<ExtIdleNotificationV1, ()> for WaylandMonitorDispatchState {
 pub(crate) struct WaylandIdleMonitor {
     shared: Arc<StdMutex<WaylandIdleTrackerState>>,
     activity_tx: broadcast::Sender<()>,
+    disconnect_tx: watch::Sender<bool>,
     task: JoinHandle<()>,
 }
 
@@ -205,6 +206,7 @@ impl WaylandIdleMonitor {
             notification_timeout,
         )));
         let (activity_tx, _) = broadcast::channel(32);
+        let (disconnect_tx, _) = watch::channel(false);
 
         let mut dispatch_state = WaylandMonitorDispatchState {
             seat: None,
@@ -250,6 +252,7 @@ impl WaylandIdleMonitor {
             .map_err(|e| IdleProbeError::Connection(e.to_string()))?;
 
         let shared_bg = Arc::clone(&shared);
+        let disconnect_bg = disconnect_tx.clone();
         let task = tokio::spawn(async move {
             let _keep_notifier = notifier;
             let _keep_seat = seat;
@@ -282,11 +285,13 @@ impl WaylandIdleMonitor {
             }
 
             shared_bg.lock().unwrap().on_disconnected();
+            let _ = disconnect_bg.send(true);
         });
 
         Ok(Self {
             shared,
             activity_tx,
+            disconnect_tx,
             task,
         })
     }
@@ -302,8 +307,8 @@ impl WaylandIdleMonitor {
             .is_user_active_trailing(window, Instant::now())
     }
 
-    pub(crate) fn subscribe_activity(&self) -> broadcast::Receiver<()> {
-        self.activity_tx.subscribe()
+    pub(crate) fn subscribe_activity(&self) -> (broadcast::Receiver<()>, watch::Receiver<bool>) {
+        (self.activity_tx.subscribe(), self.disconnect_tx.subscribe())
     }
 }
 

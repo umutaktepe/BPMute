@@ -659,3 +659,378 @@ async fn test_virtual_time_activity_hold_expiry_applies_cancelled_fp_penalty_and
 
     daemon.shutdown().await;
 }
+
+#[tokio::test(start_paused = true)]
+async fn test_virtual_time_live_debounced_desktop_activity_cancels_candidate_and_unfreezes_baseline()
+ {
+    use common::daemon::{complete_warmup_and_wait, send_sleep_descent_stream};
+
+    let temp = TempDir::new().unwrap();
+    let start_utc = Utc.with_ymd_and_hms(2026, 11, 19, 23, 0, 0).unwrap();
+    let executor = Arc::new(FakeActionExecutor::new());
+    let notifier = Arc::new(FakeNotifier::new());
+    let idle_probe = Arc::new(FakeIdleProbe::new(IdleBackendKind::WaylandExtIdleV2));
+    let (source, wearable_tx) = TestWearableSource::new();
+
+    let (daemon, paths, clock) = spawn_idle_test_daemon(
+        &temp,
+        start_utc,
+        ActionsConfig {
+            power_action: PowerAction::None,
+            grace_period_sec: Some(30),
+            ..ActionsConfig::default()
+        },
+        executor,
+        notifier,
+        Arc::clone(&idle_probe),
+        Arc::new(source),
+    )
+    .await;
+
+    let mut sub = IpcClient::connect(&paths.socket_path).await.unwrap();
+    sub.request("daemon.subscribe", json!({})).await.unwrap();
+    let _snap = sub.next_event().await.unwrap();
+    let mut rpc = IpcClient::connect(&paths.socket_path).await.unwrap();
+
+    let desc = default_test_wearable();
+    let base_ts = start_utc.timestamp_millis();
+    let after_warmup_ts = complete_warmup_and_wait(&wearable_tx, &desc, &mut sub, base_ts).await;
+    tokio::time::advance(Duration::from_secs(500)).await;
+
+    // Stream descent until p_sleep >= 0.30 (baseline frozen) while still in Monitoring,
+    // just before crossing Candidate threshold.
+    let mut ts = after_warmup_ts;
+    let mut frozen_in_monitoring = false;
+    for step in 0..40 {
+        send_sleep_descent_stream(
+            &wearable_tx,
+            &desc,
+            ts,
+            15,
+            68.0 - (step as f64) * 0.25,
+            56.0,
+        )
+        .await;
+        ts += 15_000;
+        tokio::time::advance(Duration::from_secs(15)).await;
+        loop {
+            let ev = sub.next_event().await.unwrap();
+            if ev.event == "EpochUpdate" {
+                let p_sleep = ev.data["epoch"]["p_sleep"].as_f64().unwrap();
+                let frozen = ev.data["epoch"]["baseline_frozen"].as_bool().unwrap();
+                if frozen && (0.30..0.55).contains(&p_sleep) {
+                    frozen_in_monitoring = true;
+                }
+                break;
+            }
+            if ev.event == "StateChanged" && ev.data["monitoring_state"] == "Candidate" {
+                break;
+            }
+        }
+        if frozen_in_monitoring
+            || daemon.core().status().monitoring_state.to_string() == "Candidate"
+        {
+            break;
+        }
+    }
+    assert!(
+        frozen_in_monitoring,
+        "Monitoring should freeze Quiet-Wake Baseline once p_sleep >= 0.30"
+    );
+
+    // Trigger desktop activity in Monitoring -> unfreezes Quiet-Wake Baseline.
+    idle_probe.trigger_activity();
+    let mut saw_unfrozen_epoch = false;
+    for _ in 0..8 {
+        common::daemon::send_synthetic_wave_stream(
+            &wearable_tx,
+            &desc,
+            common::daemon::SyntheticStreamParams {
+                start_ts_ms: ts,
+                count_sec: 15,
+                base_bpm: 78.0,
+                bpm_amplitude: 2.0,
+                ..common::daemon::SyntheticStreamParams::default()
+            },
+        )
+        .await;
+        ts += 15_000;
+        tokio::time::advance(Duration::from_secs(15)).await;
+        loop {
+            let ev = sub.next_event().await.unwrap();
+            if ev.event == "EpochUpdate" {
+                if !ev.data["epoch"]["baseline_frozen"].as_bool().unwrap() {
+                    saw_unfrozen_epoch = true;
+                }
+                break;
+            }
+        }
+        if saw_unfrozen_epoch {
+            break;
+        }
+    }
+    assert!(
+        saw_unfrozen_epoch,
+        "live DesktopActivity in Monitoring must unfreeze Quiet-Wake Baseline"
+    );
+
+    // Advance >= 3s and stream sleep descent until Candidate is entered.
+    tokio::time::advance(Duration::from_secs(4)).await;
+    let mut cand_entered = false;
+    for step in 0..40 {
+        let start_bpm = (66.0 - (step as f64) * 0.4).max(55.0);
+        send_sleep_descent_stream(&wearable_tx, &desc, ts, 15, start_bpm, 54.0).await;
+        ts += 15_000;
+        tokio::time::advance(Duration::from_secs(15)).await;
+        loop {
+            let ev = sub.next_event().await.unwrap();
+            if ev.event == "StateChanged" && ev.data["monitoring_state"] == "Candidate" {
+                cand_entered = true;
+                break;
+            }
+            if ev.event == "EpochUpdate" {
+                break;
+            }
+        }
+        if cand_entered {
+            break;
+        }
+    }
+    assert!(cand_entered, "engine must enter Candidate on sleep descent");
+
+    // Prime debounce right before testing < 3s suppression: send 14s, trigger at T_0,
+    // wait 500ms (< 3s) and trigger again -> still Candidate; wait 4s and trigger -> Monitoring.
+    idle_probe.trigger_activity();
+    let mut cancelled_to_monitoring = false;
+    for _ in 0..10_000 {
+        let ev = sub.next_event().await.unwrap();
+        if ev.event == "StateChanged" && ev.data["monitoring_state"] == "Monitoring" {
+            cancelled_to_monitoring = true;
+            break;
+        }
+    }
+    assert!(
+        cancelled_to_monitoring,
+        "live DesktopActivity must immediately cancel Candidate back to Monitoring"
+    );
+
+    // Re-enter Candidate, test < 3s debounce suppression, then >= 3s cancellation.
+    // Stream 1s at a time and trigger activity before each packet in Monitoring so
+    // last_desktop_activity_ms is 0..2s old when Candidate is entered.
+    tokio::time::advance(Duration::from_secs(4)).await;
+    cand_entered = false;
+    for sec in 0..600 {
+        idle_probe.trigger_activity();
+        for _ in 0..4 {
+            tokio::task::yield_now().await;
+        }
+        let start_bpm = (64.0 - (sec as f64) * 0.03).max(55.0) + 0.35 * ((sec as f64) * 0.4).sin();
+        send_sleep_descent_stream(&wearable_tx, &desc, ts, 1, start_bpm, 54.0).await;
+        ts += 1_000;
+        tokio::time::advance(Duration::from_secs(1)).await;
+        for _ in 0..4 {
+            tokio::task::yield_now().await;
+        }
+        if daemon.core().status().monitoring_state.to_string() == "Candidate" {
+            cand_entered = true;
+            break;
+        }
+    }
+    assert!(
+        cand_entered,
+        "engine must re-enter Candidate after sleep descent"
+    );
+    // Drain any buffered events up to StateChanged(Candidate).
+    loop {
+        let ev = sub.next_event().await.unwrap();
+        if ev.event == "StateChanged" && ev.data["monitoring_state"] == "Candidate" {
+            break;
+        }
+    }
+
+    // Triggering activity within 3s of the previous forwarded activity must be debounced.
+    idle_probe.trigger_activity();
+    for _ in 0..4 {
+        tokio::task::yield_now().await;
+    }
+    let st = rpc.request("daemon.status", json!({})).await.unwrap();
+    assert_eq!(
+        st["monitoring_state"], "Candidate",
+        "desktop activity within 3s debounce window must not cancel Candidate"
+    );
+
+    // Advance >= 3s past previous activity so Candidate cancellation is forwarded.
+    tokio::time::advance(Duration::from_secs(3)).await;
+    idle_probe.trigger_activity();
+
+    cancelled_to_monitoring = false;
+    for _ in 0..10_000 {
+        let ev = sub.next_event().await.unwrap();
+        if ev.event == "StateChanged" && ev.data["monitoring_state"] == "Monitoring" {
+            cancelled_to_monitoring = true;
+            break;
+        }
+    }
+    assert!(
+        cancelled_to_monitoring,
+        "live DesktopActivity after 3s debounce must cancel Candidate back to Monitoring"
+    );
+    let _ = clock.now_utc();
+
+    daemon.shutdown().await;
+}
+
+#[tokio::test(start_paused = true)]
+async fn test_virtual_time_rapid_wake_window_15m_desktop_activity_vs_post_window_rebound() {
+    use common::daemon::{complete_warmup_and_wait, drive_daemon_to_sleeping, stream_wave_chunks};
+
+    // Part 1: Inside the 15-minute Rapid Wake Window (at 885 s < 900 s), even with elevated wake HR,
+    // live DesktopActivity triggers PostTriggerRapidWake (Monitoring + 15-min cooldown + FP),
+    // NOT DesktopWakeRebound!
+    let temp = TempDir::new().unwrap();
+    let start_utc = Utc.with_ymd_and_hms(2026, 11, 19, 23, 0, 0).unwrap();
+    let executor = Arc::new(FakeActionExecutor::new());
+    let notifier = Arc::new(FakeNotifier::new());
+    let idle_probe = Arc::new(FakeIdleProbe::new(IdleBackendKind::WaylandExtIdleV2));
+    let (source, wearable_tx) = TestWearableSource::new();
+
+    let (daemon, paths, _clock) = spawn_idle_test_daemon(
+        &temp,
+        start_utc,
+        ActionsConfig {
+            power_action: PowerAction::None,
+            lock_screen: true,
+            pause_media: false,
+            grace_period_sec: Some(10),
+            ..ActionsConfig::default()
+        },
+        executor,
+        notifier,
+        Arc::clone(&idle_probe),
+        Arc::new(source),
+    )
+    .await;
+
+    let mut sub = IpcClient::connect(&paths.socket_path).await.unwrap();
+    sub.request("daemon.subscribe", json!({})).await.unwrap();
+    let _snap = sub.next_event().await.unwrap();
+
+    let desc = default_test_wearable();
+    let base_ts = start_utc.timestamp_millis();
+    let ts_after_warmup = complete_warmup_and_wait(&wearable_tx, &desc, &mut sub, base_ts).await;
+    tokio::time::advance(Duration::from_secs(500)).await;
+
+    let mut ts = drive_daemon_to_sleeping(&wearable_tx, &desc, &mut sub, ts_after_warmup, 10).await;
+
+    // Stream 14m (840s) sleep HR + 45s elevated wake HR = 885s (< 900s boundary).
+    ts = stream_wave_chunks(&wearable_tx, &desc, &mut sub, ts, 56, 55.0, 1.5).await;
+    ts = stream_wave_chunks(&wearable_tx, &desc, &mut sub, ts, 3, 84.0, 2.0).await;
+    assert_eq!(
+        daemon.core().status().monitoring_state.to_string(),
+        "Sleeping"
+    );
+
+    // At 885 s (< 900 s): live DesktopActivity must revert to Monitoring via PostTriggerRapidWake,
+    // NOT close to Standby via DesktopWakeRebound!
+    idle_probe.trigger_activity();
+    let mut reverted = false;
+    for _ in 0..10_000 {
+        let ev = sub.next_event().await.unwrap();
+        assert_ne!(
+            ev.event, "SessionClosed",
+            "DesktopActivity inside 15-min Rapid Wake Window must not prematurely close session"
+        );
+        if ev.event == "StateChanged" && ev.data["monitoring_state"] == "Monitoring" {
+            reverted = true;
+            break;
+        }
+    }
+    assert!(
+        reverted,
+        "DesktopActivity inside 15-min Rapid Wake Window must revert Sleeping -> Monitoring"
+    );
+
+    // Cooldown suppresses re-entering Candidate even when streaming sleep HR for 5 min.
+    let _ts = stream_wave_chunks(&wearable_tx, &desc, &mut sub, ts, 20, 54.0, 1.2).await;
+    let mut rpc = IpcClient::connect(&paths.socket_path).await.unwrap();
+    let st = rpc.request("daemon.status", json!({})).await.unwrap();
+    assert_eq!(
+        st["monitoring_state"], "Monitoring",
+        "15-min rapid-wake cooldown must suppress Candidate re-entry"
+    );
+
+    drop(wearable_tx);
+    let closed_id = await_session_closed_and_calibration(&mut sub).await;
+    let detail = rpc
+        .request("session.get", json!({ "id": closed_id }))
+        .await
+        .unwrap();
+    assert_eq!(detail["session"]["rapid_wake_fp_count"], 1);
+    let list = rpc
+        .request("session.list", json!({ "limit": 10 }))
+        .await
+        .unwrap();
+    assert_eq!(list["sessions"][0]["fp_count"], 1);
+    daemon.shutdown().await;
+
+    // Part 2: At/after the 900s Rapid Wake Window elapses, live DesktopActivity paired with
+    // physiological wake rebound closes the Monitoring Session to Standby via DesktopWakeRebound.
+    let temp2 = TempDir::new().unwrap();
+    let executor2 = Arc::new(FakeActionExecutor::new());
+    let notifier2 = Arc::new(FakeNotifier::new());
+    let idle_probe2 = Arc::new(FakeIdleProbe::new(IdleBackendKind::WaylandExtIdleV2));
+    let (source2, wearable_tx2) = TestWearableSource::new();
+
+    let (daemon2, paths2, _) = spawn_idle_test_daemon(
+        &temp2,
+        start_utc,
+        ActionsConfig {
+            power_action: PowerAction::None,
+            lock_screen: true,
+            pause_media: false,
+            grace_period_sec: Some(10),
+            ..ActionsConfig::default()
+        },
+        executor2,
+        notifier2,
+        Arc::clone(&idle_probe2),
+        Arc::new(source2),
+    )
+    .await;
+
+    let mut sub2 = IpcClient::connect(&paths2.socket_path).await.unwrap();
+    sub2.request("daemon.subscribe", json!({})).await.unwrap();
+    let _snap2 = sub2.next_event().await.unwrap();
+
+    let ts2_w = complete_warmup_and_wait(&wearable_tx2, &desc, &mut sub2, base_ts).await;
+    tokio::time::advance(Duration::from_secs(500)).await;
+    let mut ts2 = drive_daemon_to_sleeping(&wearable_tx2, &desc, &mut sub2, ts2_w, 10).await;
+
+    // Stream exact 900s (60 * 15s = 15 min) of sleep HR, then 45s elevated wake HR.
+    ts2 = stream_wave_chunks(&wearable_tx2, &desc, &mut sub2, ts2, 60, 55.0, 1.5).await;
+    let _ts2 = stream_wave_chunks(&wearable_tx2, &desc, &mut sub2, ts2, 3, 86.0, 2.0).await;
+    assert_eq!(
+        daemon2.core().status().monitoring_state.to_string(),
+        "Sleeping"
+    );
+
+    idle_probe2.trigger_activity();
+    let mut closed_reason = String::new();
+    for _ in 0..10_000 {
+        let ev = sub2.next_event().await.unwrap();
+        if ev.event == "SessionClosed" {
+            closed_reason = ev.data["session"]["session"]["end_reason"]
+                .as_str()
+                .unwrap()
+                .to_string();
+            break;
+        }
+    }
+    assert_eq!(closed_reason, "desktop_wake_rebound");
+    assert_eq!(
+        daemon2.core().status().monitoring_state.to_string(),
+        "Standby"
+    );
+
+    daemon2.shutdown().await;
+}

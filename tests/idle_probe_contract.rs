@@ -226,6 +226,19 @@ async fn test_fake_idle_probe_pre_gate_and_settle_delay() {
     fake.trigger_activity();
     tokio::time::sleep(Duration::from_millis(50)).await;
     assert!(rx.try_recv().is_ok());
+
+    // Continuous subscription delivers repeated activity events and degrades cleanly to no-op.
+    let mut sub_rx = fake.subscribe_activity().await.unwrap();
+    fake.trigger_activity();
+    fake.trigger_activity();
+    assert_eq!(sub_rx.recv().await, Some(()));
+    assert_eq!(sub_rx.recv().await, Some(()));
+
+    let fake_degraded = FakeIdleProbe::new(IdleBackendKind::Degraded);
+    let mut degraded_rx = fake_degraded.subscribe_activity().await.unwrap();
+    fake_degraded.trigger_activity();
+    tokio::task::yield_now().await;
+    assert!(degraded_rx.try_recv().is_err());
 }
 
 #[tokio::test(start_paused = true)]
@@ -258,11 +271,9 @@ async fn test_system_idle_probe_degraded_fallback_headless() {
         .await;
     assert!(rx.is_ok());
 
-    // Post-trigger activity stream can be established without error and returns false on degraded
-    let post_active = probe
-        .watch_post_trigger_activity(Duration::from_millis(10))
-        .await;
-    assert!(!post_active);
+    // Continuous activity stream degrades cleanly to a no-op stream on Degraded
+    let mut cont_rx = probe.subscribe_activity().await.unwrap();
+    assert_eq!(cont_rx.recv().await, None);
 }
 
 mod fake_wayland {
@@ -690,5 +701,53 @@ async fn test_wayland_monitor_reconnects_after_compositor_disconnect() {
             .is_user_active_trailing(Duration::from_secs(120))
             .await
             .unwrap()
+    );
+}
+
+#[tokio::test(start_paused = true)]
+async fn test_wayland_continuous_subscribe_delivers_repeated_resumed_cycles_and_reconnects() {
+    use bpmute::idle::traits::{IdleBackendKind, IdleProbe};
+
+    let (_temp, mut compositor, probe) = setup_fake_wayland_probe("wayland-continuous", 2);
+
+    assert_eq!(
+        probe.resolve_backend().await,
+        IdleBackendKind::WaylandExtIdleV2
+    );
+    let created = compositor.created_rx.recv().await.unwrap();
+    assert_eq!(created.opcode, 2);
+
+    let mut activity_rx = probe.subscribe_activity().await.unwrap();
+
+    // Repeated Idled -> Resumed cycles on the persistent ext_idle_notification_v1 must
+    // reliably deliver every Resumed event without re-creating notification objects.
+    for cycle in 1..=3 {
+        compositor.send_idled().await;
+        flush_wayland_io().await;
+        compositor.send_resumed().await;
+        flush_wayland_io().await;
+        assert_eq!(
+            activity_rx.try_recv(),
+            Ok(()),
+            "cycle {cycle} must deliver Resumed on continuous Wayland subscription"
+        );
+    }
+
+    assert_eq!(compositor.notifications.lock().unwrap().len(), 1);
+
+    // Drop compositor client connection, let monitor observe EOF and auto-reconnect.
+    compositor.drop_client().await;
+    flush_wayland_io().await;
+    let reconnected = compositor.created_rx.recv().await.unwrap();
+    assert_eq!(reconnected.opcode, 2);
+
+    compositor.send_idled().await;
+    flush_wayland_io().await;
+    compositor.send_resumed().await;
+    flush_wayland_io().await;
+    assert_eq!(
+        activity_rx.try_recv(),
+        Ok(()),
+        "reconnected Wayland monitor must continue delivering Resumed events"
     );
 }

@@ -1,7 +1,8 @@
 use std::sync::Arc;
 use std::time::Duration;
 
-use tokio::sync::mpsc;
+use tokio::sync::{mpsc, watch};
+use tokio::task::JoinHandle;
 
 use crate::actions::grace::{GraceControlCmd, GraceRunOutcome, GraceRunParams};
 use crate::actions::pipeline::{PipelineContext, PipelineResult};
@@ -14,7 +15,137 @@ use crate::sleep_engine::{DetectorState, GraceOutcome, GraceResult};
 
 use super::{DaemonCore, ipc_err};
 
+pub(crate) const RAPID_WAKE_WINDOW_MS: i64 = 900_000; // 15 min (ADR-0016)
+
+pub(super) struct RapidWakeWatchState {
+    session_id: String,
+    wearable_id: String,
+    until_ms: i64,
+    cancel_tx: watch::Sender<bool>,
+    task: Option<JoinHandle<()>>,
+}
+
+impl RapidWakeWatchState {
+    fn cancel(self) {
+        let _ = self.cancel_tx.send(true);
+        if let Some(task) = self.task {
+            task.abort();
+        }
+    }
+}
+
 impl DaemonCore {
+    /// Arms the 15-minute `Rapid Wake Window` for `power_action = none` and returns a cancellation receiver.
+    pub(crate) fn arm_rapid_wake_window(
+        &self,
+        session_id: &str,
+        wearable_id: &str,
+        until_ms: i64,
+    ) -> watch::Receiver<bool> {
+        let mut guard = self.rapid_wake_watch.lock().unwrap();
+        if let Some(prev) = guard.take() {
+            prev.cancel();
+        }
+        let (cancel_tx, cancel_rx) = watch::channel(false);
+        *guard = Some(RapidWakeWatchState {
+            session_id: session_id.to_string(),
+            wearable_id: wearable_id.to_string(),
+            until_ms,
+            cancel_tx,
+            task: None,
+        });
+        cancel_rx
+    }
+
+    pub(crate) fn is_rapid_wake_active_for(&self, session_id: &str) -> bool {
+        let guard = self.rapid_wake_watch.lock().unwrap();
+        guard
+            .as_ref()
+            .is_some_and(|rw| rw.session_id == session_id && !*rw.cancel_tx.borrow())
+    }
+
+    pub(crate) fn attach_rapid_wake_task(&self, session_id: &str, task: JoinHandle<()>) {
+        let mut guard = self.rapid_wake_watch.lock().unwrap();
+        if let Some(ref mut rw) = *guard
+            && rw.session_id == session_id
+            && !*rw.cancel_tx.borrow()
+        {
+            rw.task = Some(task);
+        } else {
+            task.abort();
+        }
+    }
+
+    /// Returns whether a `Rapid Wake Window` watch is currently armed and unexpired.
+    pub fn is_rapid_wake_watch_active(&self) -> bool {
+        let now_ms = self.clock.now_utc().timestamp_millis();
+        let guard = self.rapid_wake_watch.lock().unwrap();
+        guard
+            .as_ref()
+            .is_some_and(|rw| now_ms < rw.until_ms && !*rw.cancel_tx.borrow())
+    }
+
+    pub(crate) fn is_in_rapid_wake_window(&self, now_ms: i64) -> bool {
+        let guard = self.rapid_wake_watch.lock().unwrap();
+        guard
+            .as_ref()
+            .is_some_and(|rw| now_ms < rw.until_ms && !*rw.cancel_tx.borrow())
+    }
+
+    pub(crate) fn cancel_rapid_wake_if_expired(&self, now_ms: i64) {
+        let mut guard = self.rapid_wake_watch.lock().unwrap();
+        if guard.as_ref().is_some_and(|rw| now_ms >= rw.until_ms)
+            && let Some(rw) = guard.take()
+        {
+            rw.cancel();
+        }
+    }
+
+    pub(crate) fn try_consume_rapid_wake_fp_from_desktop(
+        &self,
+        now_ms: i64,
+    ) -> Option<(String, String)> {
+        let mut guard = self.rapid_wake_watch.lock().unwrap();
+        let rw = guard.take()?;
+        let within_window = now_ms < rw.until_ms;
+        let ids = (rw.session_id.clone(), rw.wearable_id.clone());
+        rw.cancel();
+        within_window.then_some(ids)
+    }
+
+    pub(crate) fn try_consume_rapid_wake_fp_from_mpris(
+        &self,
+        session_id: &str,
+        now_ms: i64,
+    ) -> Option<(String, String)> {
+        let mut guard = self.rapid_wake_watch.lock().unwrap();
+        if !guard
+            .as_ref()
+            .is_some_and(|rw| rw.session_id == session_id && !*rw.cancel_tx.borrow())
+        {
+            return None;
+        }
+        let rw = guard.take()?;
+        let _ = rw.cancel_tx.send(true);
+        // Do not abort rw.task here because this is called from within the MPRIS watch task itself.
+        (now_ms < rw.until_ms).then_some((rw.session_id, rw.wearable_id))
+    }
+
+    pub(crate) fn clear_rapid_wake_task_if_same(&self, session_id: &str) {
+        let mut guard = self.rapid_wake_watch.lock().unwrap();
+        if guard.as_ref().is_some_and(|rw| rw.session_id == session_id) {
+            guard.take();
+        }
+    }
+
+    /// Cancels any active `Rapid Wake Window` watch task cleanly.
+    pub(crate) fn cancel_rapid_wake_watch(&self) {
+        let mut guard = self.rapid_wake_watch.lock().unwrap();
+        if let Some(rw) = guard.take() {
+            rw.cancel();
+        }
+    }
+
     /// Returns whether the daemon is currently running an active Grace Period.
     pub fn is_in_grace_period(&self) -> bool {
         self.active_grace_tx.lock().unwrap().is_some()
@@ -380,6 +511,15 @@ impl DaemonCore {
                             Some(session_id.clone()),
                             Some(wearable_id.clone()),
                         );
+                        let rapid_wake_cancel_rx = (eff_actions.power_action == PowerAction::None
+                            && !core.is_dry_run())
+                        .then(|| {
+                            core.arm_rapid_wake_window(
+                                &session_id,
+                                &wearable_id,
+                                gr.ts_ms.saturating_add(RAPID_WAKE_WINDOW_MS),
+                            )
+                        });
                         if !core.is_dry_run() {
                             *core.sleep_triggered_at.lock().unwrap() = Some(gr.ts_ms);
                             *core.trigger_power_action.lock().unwrap() = eff_actions.power_action;
@@ -433,63 +573,46 @@ impl DaemonCore {
                             _ => {}
                         }
 
-                        if eff_actions.power_action == PowerAction::None && !core.is_dry_run() {
+                        if let Some(mut cancel_rx) = rapid_wake_cancel_rx
+                            && !res.paused_players.is_empty()
+                            && core.is_rapid_wake_active_for(&session_id)
+                        {
                             let c_watch = Arc::clone(&core);
                             let paused_targets = res.paused_players.clone();
                             let s_id = session_id.clone();
-                            let w_id = wearable_id.clone();
-                            tokio::spawn(async move {
-                                let mpris_watch = async {
-                                    if paused_targets.is_empty() {
-                                        std::future::pending::<bool>().await
-                                    } else {
-                                        c_watch
-                                            .action_executor
-                                            .watch_mpris_resume(&paused_targets)
-                                            .await
-                                    }
+                            let mut shutdown_rx = core.shutdown_rx.clone();
+                            let task = tokio::spawn(async move {
+                                let resumed = tokio::select! {
+                                    biased;
+                                    _ = shutdown_rx.changed() => false,
+                                    _ = cancel_rx.changed() => false,
+                                    resumed = c_watch.action_executor.watch_mpris_resume(&paused_targets) => resumed,
                                 };
-                                let idle_watch = c_watch
-                                    .idle_probe
-                                    .watch_post_trigger_activity(Duration::from_secs(300));
-
-                                let trigger_fp = |reason: &'static str| {
-                                    let c = Arc::clone(&c_watch);
-                                    let s = s_id.clone();
-                                    let w = w_id.clone();
-                                    async move {
-                                        tracing::info!("{reason}; recording FP");
-                                        let now_ms = c.clock.now_utc().timestamp_millis();
-                                        c.set_detector_phase(
+                                if resumed {
+                                    let now_ms = c_watch.clock.now_utc().timestamp_millis();
+                                    if let Some((s, w)) =
+                                        c_watch.try_consume_rapid_wake_fp_from_mpris(&s_id, now_ms)
+                                    {
+                                        tracing::info!(
+                                            "MPRIS player resumed playback within 15-min Rapid Wake Window; recording FP"
+                                        );
+                                        c_watch.set_detector_phase(
                                             DetectorState::Monitoring,
                                             Some(s),
                                             Some(w),
                                         );
-                                        c.deliver_grace_outcome(GraceOutcome {
-                                            ts_ms: now_ms,
-                                            outcome: GraceResult::PostTriggerRapidWake,
-                                        })
-                                        .await;
+                                        c_watch
+                                            .deliver_grace_outcome(GraceOutcome {
+                                                ts_ms: now_ms,
+                                                outcome: GraceResult::PostTriggerRapidWake,
+                                            })
+                                            .await;
                                     }
-                                };
-
-                                tokio::select! {
-                                    resumed = mpris_watch => {
-                                        if resumed {
-                                            trigger_fp(
-                                                "MPRIS player resumed playback within 5-min post-trigger watch"
-                                            ).await;
-                                        }
-                                    }
-                                    activity = idle_watch => {
-                                        if activity {
-                                            trigger_fp(
-                                                "desktop user activity detected within 5-min post-trigger watch"
-                                            ).await;
-                                        }
-                                    }
+                                } else {
+                                    c_watch.clear_rapid_wake_task_if_same(&s_id);
                                 }
                             });
+                            core.attach_rapid_wake_task(&session_id, task);
                         }
                     } else {
                         if matches!(

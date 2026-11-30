@@ -3,6 +3,8 @@
     reason = "shared test harness items are used selectively by separate integration test binaries"
 )]
 
+use std::time::Duration;
+
 use tokio::sync::{mpsc, watch};
 
 use bpmute::daemon::{WearableEvent, WearableSource};
@@ -200,4 +202,87 @@ pub async fn send_trace_slice(
             EngineEvent::DesktopActivity(_) | EngineEvent::GraceOutcome(_) => {}
         }
     }
+}
+
+/// Streams `chunks_15s` 15-second batches of synthetic wave HR, advancing virtual time and
+/// draining `EpochUpdate` events up to the final batch. Returns the updated timestamp.
+pub async fn stream_wave_chunks(
+    wearable_tx: &mpsc::Sender<WearableEvent>,
+    desc: &WearableDescriptor,
+    sub_client: &mut IpcClient,
+    mut ts: i64,
+    chunks_15s: usize,
+    base_bpm: f64,
+    bpm_amplitude: f64,
+) -> i64 {
+    for _ in 0..chunks_15s {
+        send_synthetic_wave_stream(
+            wearable_tx,
+            desc,
+            SyntheticStreamParams {
+                start_ts_ms: ts,
+                count_sec: 15,
+                base_bpm,
+                bpm_amplitude,
+                ..SyntheticStreamParams::default()
+            },
+        )
+        .await;
+        ts += 15_000;
+        tokio::time::advance(Duration::from_secs(15)).await;
+    }
+    if chunks_15s > 0 {
+        loop {
+            let ev = sub_client.next_event().await.unwrap();
+            if ev.event == "EpochUpdate"
+                && ev.data["epoch"]["ts_ms"]
+                    .as_i64()
+                    .is_some_and(|t| t >= ts - 20_000)
+            {
+                break;
+            }
+        }
+    }
+    ts
+}
+
+/// Streams sleep-descent HR until `Confirmed`, advances past `grace_sec`, and waits for `Sleeping`.
+pub async fn drive_daemon_to_sleeping(
+    wearable_tx: &mpsc::Sender<WearableEvent>,
+    desc: &WearableDescriptor,
+    sub_client: &mut IpcClient,
+    mut ts: i64,
+    grace_sec: u64,
+) -> i64 {
+    let mut confirmed = false;
+    for step in 0..60 {
+        let start_bpm = (66.0 - (step as f64) * 0.4).max(55.0);
+        send_sleep_descent_stream(wearable_tx, desc, ts, 15, start_bpm, 54.0).await;
+        ts += 15_000;
+        tokio::time::advance(Duration::from_secs(15)).await;
+        loop {
+            let ev = sub_client.next_event().await.unwrap();
+            if ev.event == "StateChanged" && ev.data["monitoring_state"] == "Confirmed" {
+                confirmed = true;
+                break;
+            }
+            if ev.event == "EpochUpdate" {
+                break;
+            }
+        }
+        if confirmed {
+            break;
+        }
+    }
+    assert!(confirmed, "SleepEngine must reach Confirmed");
+
+    tokio::time::advance(Duration::from_secs(grace_sec + 1)).await;
+    ts += ((grace_sec + 1) as i64) * 1000;
+    loop {
+        let ev = sub_client.next_event().await.unwrap();
+        if ev.event == "StateChanged" && ev.data["monitoring_state"] == "Sleeping" {
+            break;
+        }
+    }
+    ts
 }

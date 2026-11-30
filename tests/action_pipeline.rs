@@ -336,7 +336,7 @@ async fn test_has_playing_players_without_side_effects() {
 async fn test_watch_mpris_resume_timeout_and_trigger() {
     let executor = Arc::new(FakeActionExecutor::new());
 
-    // 1) Test 300s timeout completes with false
+    // 1) Test 900s (15 min) Rapid Wake Window timeout completes with false
     let ex_clone = Arc::clone(&executor);
     let watch_handle = tokio::spawn(async move {
         ex_clone
@@ -344,9 +344,9 @@ async fn test_watch_mpris_resume_timeout_and_trigger() {
             .await
     });
 
-    tokio::time::sleep(std::time::Duration::from_secs(301)).await;
+    tokio::time::sleep(std::time::Duration::from_secs(901)).await;
     let resumed = watch_handle.await.unwrap();
-    assert!(!resumed, "expected timeout to return false");
+    assert!(!resumed, "expected 900s timeout to return false");
 
     // 2) Test trigger_mpris_resume causes watch to return true
     let executor2 = Arc::new(FakeActionExecutor::new());

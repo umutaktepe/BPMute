@@ -1,7 +1,7 @@
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
-use tokio::sync::mpsc;
+use tokio::sync::{broadcast, mpsc};
 
 use crate::config::PowerAction;
 
@@ -10,7 +10,6 @@ use super::traits::{
     NotificationEvent, Notifier, PowerActionResult, is_player_ignored,
 };
 
-#[derive(Default)]
 struct FakeActionExecutorInner {
     available_players: Vec<String>,
     playing_players: Vec<String>,
@@ -18,8 +17,7 @@ struct FakeActionExecutorInner {
     command_override: Option<Result<CommandOutput, ActionError>>,
     power_action_override: Option<Result<PowerActionResult, ActionError>>,
     lock_screen_error: Option<String>,
-    resume_tx: Option<mpsc::Sender<()>>,
-    resume_rx: Option<mpsc::Receiver<()>>,
+    resume_tx: broadcast::Sender<()>,
     power_action_tx: Option<mpsc::UnboundedSender<PowerAction>>,
 }
 
@@ -30,7 +28,7 @@ pub struct FakeActionExecutor {
 
 impl Default for FakeActionExecutor {
     fn default() -> Self {
-        let (tx, rx) = mpsc::channel(1);
+        let (tx, _) = broadcast::channel(16);
         Self {
             inner: Arc::new(Mutex::new(FakeActionExecutorInner {
                 available_players: Vec::new(),
@@ -39,8 +37,7 @@ impl Default for FakeActionExecutor {
                 command_override: None,
                 power_action_override: None,
                 lock_screen_error: None,
-                resume_tx: Some(tx),
-                resume_rx: Some(rx),
+                resume_tx: tx,
                 power_action_tx: None,
             })),
         }
@@ -54,9 +51,7 @@ impl FakeActionExecutor {
 
     pub fn trigger_mpris_resume(&self) {
         let guard = self.inner.lock().expect("mutex poisoned");
-        if let Some(ref tx) = guard.resume_tx {
-            let _ = tx.try_send(());
-        }
+        let _ = guard.resume_tx.send(());
     }
 
     pub fn set_available_players(&self, players: &[&str]) {
@@ -211,16 +206,12 @@ impl ActionExecutor for FakeActionExecutor {
             let mut rx = {
                 let mut guard = self.inner.lock().expect("mutex poisoned");
                 guard.events.push("watch_mpris_resume".to_string());
-                guard.resume_rx.take()
+                guard.resume_tx.subscribe()
             };
-            if let Some(ref mut receiver) = rx {
-                tokio::select! {
-                    res = receiver.recv() => res.is_some(),
-                    _ = tokio::time::sleep(Duration::from_secs(300)) => false,
-                }
-            } else {
-                tokio::time::sleep(Duration::from_secs(300)).await;
-                false
+            tokio::select! {
+                biased;
+                res = rx.recv() => matches!(res, Ok(()) | Err(broadcast::error::RecvError::Lagged(_))),
+                _ = tokio::time::sleep(Duration::from_secs(900)) => false,
             }
         })
     }

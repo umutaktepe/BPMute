@@ -187,8 +187,10 @@ pub trait IdleProbe: Send + Sync {
         settle_delay: Duration,
     ) -> BoxFuture<'a, Result<mpsc::Receiver<()>, IdleProbeError>>;
 
-    /// Watches for desktop user activity during the 5-minute post-trigger false-positive watch window.
+    /// Subscribes to continuous desktop user activity events across active backends.
     ///
-    /// Returns `true` if physical input occurred before `timeout` elapsed, or `false` on clean completion.
-    fn watch_post_trigger_activity<'a>(&'a self, timeout: Duration) -> BoxFuture<'a, bool>;
+    /// Degrades cleanly to a closed no-op stream on `IdleBackendKind::Degraded`.
+    fn subscribe_activity<'a>(
+        &'a self,
+    ) -> BoxFuture<'a, Result<mpsc::Receiver<()>, IdleProbeError>>;
 }

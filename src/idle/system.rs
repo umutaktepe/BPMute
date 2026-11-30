@@ -74,7 +74,7 @@ pub struct SystemIdleProbe {
     env: Arc<dyn EnvSource>,
     cached_backend: Mutex<Option<IdleBackendKind>>,
     cached_display_env: Mutex<Option<DisplayEnvironment>>,
-    wayland_monitor: Mutex<Option<WaylandIdleMonitor>>,
+    wayland_monitor: Arc<Mutex<Option<WaylandIdleMonitor>>>,
 }
 
 impl SystemIdleProbe {
@@ -84,7 +84,7 @@ impl SystemIdleProbe {
             env,
             cached_backend: Mutex::new(None),
             cached_display_env: Mutex::new(None),
-            wayland_monitor: Mutex::new(None),
+            wayland_monitor: Arc::new(Mutex::new(None)),
         }
     }
 
@@ -150,6 +150,7 @@ impl SystemIdleProbe {
         tx: mpsc::Sender<()>,
         start: tokio::time::Instant,
         settle_delay: Duration,
+        continuous: bool,
     ) {
         let conn = match self.session_bus().await {
             Ok(c) => c,
@@ -181,7 +182,23 @@ impl SystemIdleProbe {
             }
         };
         tokio::spawn(async move {
-            while let Some(signal) = stream.next().await {
+            loop {
+                let signal_opt = tokio::select! {
+                    _ = tx.closed() => {
+                        if let Err(err) = proxy.remove_watch(watch_id).await {
+                            tracing::debug!(
+                                watch_id,
+                                error = %err,
+                                "failed to remove Mutter watch on close"
+                            );
+                        }
+                        break;
+                    }
+                    sig = stream.next() => sig,
+                };
+                let Some(signal) = signal_opt else {
+                    break;
+                };
                 let fired_id = match signal.args() {
                     Ok(args) => args,
                     Err(err) => {
@@ -191,28 +208,32 @@ impl SystemIdleProbe {
                 };
                 if fired_id.id == watch_id {
                     if tokio::time::Instant::now().duration_since(start) >= settle_delay {
-                        let _ = tx.send(()).await;
-                        if let Err(err) = proxy.remove_watch(watch_id).await {
-                            tracing::debug!(
-                                watch_id,
-                                error = %err,
-                                "failed to remove fired Mutter watch"
-                            );
+                        if tx.send(()).await.is_err() {
+                            break;
                         }
-                        break;
+                        if !continuous {
+                            if let Err(err) = proxy.remove_watch(watch_id).await {
+                                tracing::debug!(
+                                    watch_id,
+                                    error = %err,
+                                    "failed to remove fired Mutter watch"
+                                );
+                            }
+                            break;
+                        }
                     } else {
                         tracing::debug!(
                             "Mutter user activity fired within settle delay; re-arming one-shot watch"
                         );
-                        match proxy.add_user_active_watch().await {
-                            Ok(new_id) => watch_id = new_id,
-                            Err(err) => {
-                                tracing::warn!(
-                                    error = %err,
-                                    "failed to re-arm Mutter user-active watch"
-                                );
-                                break;
-                            }
+                    }
+                    match proxy.add_user_active_watch().await {
+                        Ok(new_id) => watch_id = new_id,
+                        Err(err) => {
+                            tracing::warn!(
+                                error = %err,
+                                "failed to re-arm Mutter user-active watch"
+                            );
+                            break;
                         }
                     }
                 }
@@ -377,164 +398,208 @@ impl IdleProbe for SystemIdleProbe {
         &'a self,
         settle_delay: Duration,
     ) -> BoxFuture<'a, Result<mpsc::Receiver<()>, IdleProbeError>> {
-        Box::pin(async move {
-            let backend = self.resolve_backend().await;
-            let (tx, rx) = mpsc::channel(16);
-            let start = tokio::time::Instant::now();
-
-            match backend {
-                IdleBackendKind::GnomeMutter => {
-                    self.spawn_mutter_active_watch(tx, start, settle_delay)
-                        .await;
-                    Ok(rx)
-                }
-                IdleBackendKind::WaylandExtIdleV2 | IdleBackendKind::WaylandExtIdleV1 => {
-                    // Mutter watch on GNOME Wayland if GNOME Mutter is present
-                    if let Ok(conn) = self.session_bus().await
-                        && let Ok(proxy) = MutterIdleMonitorProxy::new(&conn).await
-                        && proxy.get_idletime().await.is_ok()
-                    {
-                        self.spawn_mutter_active_watch(tx, start, settle_delay)
-                            .await;
-                    } else if let Some(mut activity_rx) = self
-                        .with_wayland_monitor(backend, |m| m.subscribe_activity())
-                        .await
-                    {
-                        tokio::spawn(async move {
-                            loop {
-                                tokio::select! {
-                                    _ = tx.closed() => break,
-                                    recv_res = activity_rx.recv() => {
-                                        match recv_res {
-                                            Ok(()) | Err(tokio::sync::broadcast::error::RecvError::Lagged(_)) => {
-                                                if tokio::time::Instant::now().duration_since(start)
-                                                    >= settle_delay
-                                                {
-                                                    let _ = tx.send(()).await;
-                                                    break;
-                                                }
-                                            }
-                                            Err(tokio::sync::broadcast::error::RecvError::Closed) => break,
-                                        }
-                                    }
-                                }
-                            }
-                        });
-                    }
-                    Ok(rx)
-                }
-                IdleBackendKind::X11 => {
-                    let d_env = self.discover_display_environment().await;
-                    let display_str = d_env.display.unwrap_or_else(|| ":0".to_string());
-                    tokio::spawn(async move {
-                        let Ok((conn, screen_num)) = x11rb::connect(Some(display_str.as_str()))
-                        else {
-                            return;
-                        };
-                        let root = conn.setup().roots[screen_num].root;
-
-                        use crate::idle::jitter::{InputEvent, PointerJitterFilter};
-                        use x11rb::protocol::Event;
-                        use x11rb::protocol::xinput::{
-                            ConnectionExt as _, Device, EventMask, XIEventMask,
-                        };
-
-                        let has_xi2 = conn.xinput_xi_query_version(2, 0).is_ok();
-                        if has_xi2 {
-                            let mask = vec![
-                                XIEventMask::RAW_MOTION,
-                                XIEventMask::RAW_BUTTON_PRESS,
-                                XIEventMask::RAW_KEY_PRESS,
-                            ];
-                            let em = EventMask {
-                                deviceid: Device::ALL_MASTER.into(),
-                                mask,
-                            };
-                            if conn.xinput_xi_select_events(root, &[em]).is_ok() {
-                                let mut filter =
-                                    PointerJitterFilter::new(25.0, Duration::from_secs(2));
-                                loop {
-                                    tokio::time::sleep(Duration::from_millis(50)).await;
-                                    while let Ok(Some(event)) = conn.poll_for_event() {
-                                        let now_ms = tokio::time::Instant::now()
-                                            .duration_since(start)
-                                            .as_millis()
-                                            as i64;
-                                        let is_active = match event {
-                                            Event::XinputRawKeyPress(_) => {
-                                                filter.record_event(InputEvent::RawKeyPress, now_ms)
-                                            }
-                                            Event::XinputRawButtonPress(_) => filter
-                                                .record_event(InputEvent::RawButtonPress, now_ms),
-                                            Event::XinputRawMotion(m) => {
-                                                let (dx, dy) = if m.axisvalues_raw.len() >= 2 {
-                                                    (
-                                                        m.axisvalues_raw[0].integral as f64,
-                                                        m.axisvalues_raw[1].integral as f64,
-                                                    )
-                                                } else if !m.axisvalues_raw.is_empty() {
-                                                    (m.axisvalues_raw[0].integral as f64, 0.0)
-                                                } else {
-                                                    (0.0, 0.0)
-                                                };
-                                                filter.record_event(
-                                                    InputEvent::RawMotion { dx, dy },
-                                                    now_ms,
-                                                )
-                                            }
-                                            _ => false,
-                                        };
-                                        if is_active
-                                            && tokio::time::Instant::now().duration_since(start)
-                                                >= settle_delay
-                                        {
-                                            let _ = tx.send(()).await;
-                                            return;
-                                        }
-                                    }
-                                }
-                            }
-                        }
-
-                        // Fallback: 500 ms MIT-SCREEN-SAVER polling if XInput2 is unavailable
-                        use x11rb::protocol::screensaver::ConnectionExt as _;
-                        let mut prev_idle: Option<u32> = None;
-                        loop {
-                            tokio::time::sleep(Duration::from_millis(500)).await;
-                            let Ok(cookie) = conn.screensaver_query_info(root) else {
-                                break;
-                            };
-                            let Ok(reply) = cookie.reply() else {
-                                break;
-                            };
-                            if let Some(prev) = prev_idle
-                                && reply.ms_since_user_input < prev
-                                && tokio::time::Instant::now().duration_since(start) >= settle_delay
-                            {
-                                let _ = tx.send(()).await;
-                                break;
-                            }
-                            prev_idle = Some(reply.ms_since_user_input);
-                        }
-                    });
-                    Ok(rx)
-                }
-                IdleBackendKind::Degraded => Ok(rx),
-            }
-        })
+        Box::pin(async move { self.watch_activity_stream(settle_delay, false).await })
     }
 
-    fn watch_post_trigger_activity<'a>(&'a self, timeout: Duration) -> BoxFuture<'a, bool> {
-        Box::pin(async move {
-            let mut rx = match self.watch_grace_period_activity(Duration::ZERO).await {
-                Ok(r) => r,
-                Err(_) => return false,
-            };
-            tokio::select! {
-                biased;
-                Some(()) = rx.recv() => true,
-                _ = tokio::time::sleep(timeout) => false,
+    fn subscribe_activity<'a>(
+        &'a self,
+    ) -> BoxFuture<'a, Result<mpsc::Receiver<()>, IdleProbeError>> {
+        Box::pin(async move { self.watch_activity_stream(Duration::ZERO, true).await })
+    }
+}
+
+impl SystemIdleProbe {
+    async fn watch_activity_stream(
+        &self,
+        settle_delay: Duration,
+        continuous: bool,
+    ) -> Result<mpsc::Receiver<()>, IdleProbeError> {
+        let backend = self.resolve_backend().await;
+        let (tx, rx) = mpsc::channel(16);
+        let start = tokio::time::Instant::now();
+
+        match backend {
+            IdleBackendKind::GnomeMutter => {
+                self.spawn_mutter_active_watch(tx, start, settle_delay, continuous)
+                    .await;
+                Ok(rx)
             }
-        })
+            IdleBackendKind::WaylandExtIdleV2 | IdleBackendKind::WaylandExtIdleV1 => {
+                // Mutter watch on GNOME Wayland if GNOME Mutter is present
+                if let Ok(conn) = self.session_bus().await
+                    && let Ok(proxy) = MutterIdleMonitorProxy::new(&conn).await
+                    && proxy.get_idletime().await.is_ok()
+                {
+                    self.spawn_mutter_active_watch(tx, start, settle_delay, continuous)
+                        .await;
+                } else if let Some((mut activity_rx, mut disconnect_rx)) = self
+                    .with_wayland_monitor(backend, |m| m.subscribe_activity())
+                    .await
+                {
+                    let env = Arc::clone(&self.env);
+                    let wayland_monitor = Arc::clone(&self.wayland_monitor);
+                    let w_display = self.discover_display_environment().await.wayland_display;
+                    tokio::spawn(async move {
+                        loop {
+                            let disconnected = if *disconnect_rx.borrow() {
+                                true
+                            } else {
+                                tokio::select! {
+                                    _ = tx.closed() => break,
+                                    _ = disconnect_rx.changed() => true,
+                                    recv_res = activity_rx.recv() => {
+                                        match recv_res {
+                                            Ok(())
+                                            | Err(tokio::sync::broadcast::error::RecvError::Lagged(_)) => {
+                                                if tokio::time::Instant::now().duration_since(start)
+                                                    >= settle_delay
+                                                    && (tx.send(()).await.is_err() || !continuous)
+                                                {
+                                                    break;
+                                                }
+                                                false
+                                            }
+                                            Err(tokio::sync::broadcast::error::RecvError::Closed) => true,
+                                        }
+                                    }
+                                }
+                            };
+                            if disconnected {
+                                if !continuous {
+                                    break;
+                                }
+                                let Some(ref display_name) = w_display else {
+                                    break;
+                                };
+                                let mut guard = wayland_monitor.lock().await;
+                                let needs_reconnect =
+                                    guard.as_ref().is_none_or(|m| !m.is_connected());
+                                if needs_reconnect {
+                                    *guard = WaylandIdleMonitor::connect(
+                                        &*env,
+                                        display_name,
+                                        backend,
+                                        DEFAULT_WAYLAND_IDLE_TIMEOUT,
+                                    )
+                                    .ok();
+                                }
+                                if let Some(m) = guard.as_ref() {
+                                    (activity_rx, disconnect_rx) = m.subscribe_activity();
+                                } else {
+                                    break;
+                                }
+                            }
+                        }
+                    });
+                }
+                Ok(rx)
+            }
+            IdleBackendKind::X11 => {
+                let d_env = self.discover_display_environment().await;
+                let display_str = d_env.display.unwrap_or_else(|| ":0".to_string());
+                tokio::spawn(async move {
+                    let Ok((conn, screen_num)) = x11rb::connect(Some(display_str.as_str())) else {
+                        return;
+                    };
+                    let root = conn.setup().roots[screen_num].root;
+
+                    use crate::idle::jitter::{InputEvent, PointerJitterFilter};
+                    use x11rb::protocol::Event;
+                    use x11rb::protocol::xinput::{
+                        ConnectionExt as _, Device, EventMask, XIEventMask,
+                    };
+
+                    let has_xi2 = conn.xinput_xi_query_version(2, 0).is_ok();
+                    if has_xi2 {
+                        let mask = vec![
+                            XIEventMask::RAW_MOTION,
+                            XIEventMask::RAW_BUTTON_PRESS,
+                            XIEventMask::RAW_KEY_PRESS,
+                        ];
+                        let em = EventMask {
+                            deviceid: Device::ALL_MASTER.into(),
+                            mask,
+                        };
+                        if conn.xinput_xi_select_events(root, &[em]).is_ok() {
+                            let mut filter = PointerJitterFilter::new(25.0, Duration::from_secs(2));
+                            loop {
+                                tokio::select! {
+                                    _ = tx.closed() => return,
+                                    _ = tokio::time::sleep(Duration::from_millis(50)) => {}
+                                }
+                                let mut emitted_batch = false;
+                                while let Ok(Some(event)) = conn.poll_for_event() {
+                                    let now_ms = tokio::time::Instant::now()
+                                        .duration_since(start)
+                                        .as_millis()
+                                        as i64;
+                                    let is_active = match event {
+                                        Event::XinputRawKeyPress(_) => {
+                                            filter.record_event(InputEvent::RawKeyPress, now_ms)
+                                        }
+                                        Event::XinputRawButtonPress(_) => {
+                                            filter.record_event(InputEvent::RawButtonPress, now_ms)
+                                        }
+                                        Event::XinputRawMotion(m) => {
+                                            let (dx, dy) = if m.axisvalues_raw.len() >= 2 {
+                                                (
+                                                    m.axisvalues_raw[0].integral as f64,
+                                                    m.axisvalues_raw[1].integral as f64,
+                                                )
+                                            } else if !m.axisvalues_raw.is_empty() {
+                                                (m.axisvalues_raw[0].integral as f64, 0.0)
+                                            } else {
+                                                (0.0, 0.0)
+                                            };
+                                            filter.record_event(
+                                                InputEvent::RawMotion { dx, dy },
+                                                now_ms,
+                                            )
+                                        }
+                                        _ => false,
+                                    };
+                                    if is_active
+                                        && !emitted_batch
+                                        && tokio::time::Instant::now().duration_since(start)
+                                            >= settle_delay
+                                    {
+                                        if tx.send(()).await.is_err() || !continuous {
+                                            return;
+                                        }
+                                        emitted_batch = true;
+                                    }
+                                }
+                            }
+                        }
+                    }
+
+                    // Fallback: 500 ms MIT-SCREEN-SAVER polling if XInput2 is unavailable
+                    use x11rb::protocol::screensaver::ConnectionExt as _;
+                    let mut prev_idle: Option<u32> = None;
+                    loop {
+                        tokio::select! {
+                            _ = tx.closed() => break,
+                            _ = tokio::time::sleep(Duration::from_millis(500)) => {}
+                        }
+                        let Ok(cookie) = conn.screensaver_query_info(root) else {
+                            break;
+                        };
+                        let Ok(reply) = cookie.reply() else {
+                            break;
+                        };
+                        if let Some(prev) = prev_idle
+                            && reply.ms_since_user_input < prev
+                            && tokio::time::Instant::now().duration_since(start) >= settle_delay
+                            && (tx.send(()).await.is_err() || !continuous)
+                        {
+                            break;
+                        }
+                        prev_idle = Some(reply.ms_since_user_input);
+                    }
+                });
+                Ok(rx)
+            }
+            IdleBackendKind::Degraded => Ok(rx),
+        }
     }
 }

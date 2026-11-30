@@ -9,6 +9,7 @@ use alerts::{
     clear_reload_alert, sync_idle_alerts_locked, sync_shift_alert_locked, upsert_reload_alert,
 };
 pub use enrollment::{BluezEnrollmentDriver, EnrollmentPairingHook, NoopEnrollmentDriver};
+use grace::RapidWakeWatchState;
 use schedule::is_armed_locked;
 
 use std::collections::{HashMap, VecDeque};
@@ -79,6 +80,7 @@ pub struct DaemonCore {
     pub engine_ctrl_tx: mpsc::Sender<EngineControlEvent>,
     pub(super) active_grace_tx: Mutex<Option<mpsc::Sender<GraceControlCmd>>>,
     pub(super) active_grace_params: Mutex<Option<GraceRunParams>>,
+    rapid_wake_watch: Mutex<Option<RapidWakeWatchState>>,
     pub(super) active_discovery: tokio::sync::Mutex<Option<tokio::task::JoinHandle<()>>>,
     pub sleep_triggered_at: Mutex<Option<i64>>,
     pub trigger_power_action: Mutex<PowerAction>,
@@ -212,6 +214,7 @@ impl DaemonCore {
             engine_ctrl_tx,
             active_grace_tx: Mutex::new(None),
             active_grace_params: Mutex::new(None),
+            rapid_wake_watch: Mutex::new(None),
             active_discovery: tokio::sync::Mutex::new(None),
             sleep_triggered_at: Mutex::new(None),
             trigger_power_action: Mutex::new(PowerAction::None),

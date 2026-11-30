@@ -1,5 +1,5 @@
-use std::sync::Mutex;
 use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
 use tokio::sync::{broadcast, mpsc};
@@ -8,7 +8,7 @@ use super::traits::{BoxFuture, IdleBackendKind, IdleProbe, IdleProbeError};
 
 /// In-memory fake implementation of [`IdleProbe`] for unit and virtual-time tests.
 pub struct FakeIdleProbe {
-    backend_kind: Mutex<IdleBackendKind>,
+    backend_kind: Arc<Mutex<IdleBackendKind>>,
     user_active_trailing: AtomicBool,
     activity_tx: broadcast::Sender<()>,
 }
@@ -24,7 +24,7 @@ impl FakeIdleProbe {
     pub fn new(backend_kind: IdleBackendKind) -> Self {
         let (activity_tx, _) = broadcast::channel(32);
         Self {
-            backend_kind: Mutex::new(backend_kind),
+            backend_kind: Arc::new(Mutex::new(backend_kind)),
             user_active_trailing: AtomicBool::new(false),
             activity_tx,
         }
@@ -85,14 +85,36 @@ impl IdleProbe for FakeIdleProbe {
         })
     }
 
-    fn watch_post_trigger_activity<'a>(&'a self, timeout: Duration) -> BoxFuture<'a, bool> {
+    fn subscribe_activity<'a>(
+        &'a self,
+    ) -> BoxFuture<'a, Result<mpsc::Receiver<()>, IdleProbeError>> {
         Box::pin(async move {
-            let mut sub_rx = self.activity_tx.subscribe();
-            tokio::select! {
-                biased;
-                Ok(()) = sub_rx.recv() => true,
-                _ = tokio::time::sleep(timeout) => false,
+            let (tx, rx) = mpsc::channel(16);
+            if self.backend_kind().is_degraded() {
+                return Ok(rx);
             }
+            let mut sub_rx = self.activity_tx.subscribe();
+            let backend_kind = Arc::clone(&self.backend_kind);
+            tokio::spawn(async move {
+                loop {
+                    tokio::select! {
+                        _ = tx.closed() => break,
+                        recv_res = sub_rx.recv() => {
+                            match recv_res {
+                                Ok(()) | Err(broadcast::error::RecvError::Lagged(_)) => {
+                                    if !backend_kind.lock().unwrap().is_degraded()
+                                        && tx.send(()).await.is_err()
+                                    {
+                                        break;
+                                    }
+                                }
+                                Err(broadcast::error::RecvError::Closed) => break,
+                            }
+                        }
+                    }
+                }
+            });
+            Ok(rx)
         })
     }
 }

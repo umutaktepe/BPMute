@@ -58,7 +58,7 @@ trait LogindSession {
     fn lock(&self) -> zbus::Result<()>;
 }
 
-const DEFAULT_MPRIS_WATCH_TIMEOUT: Duration = Duration::from_secs(300);
+const DEFAULT_MPRIS_WATCH_TIMEOUT: Duration = Duration::from_secs(900);
 const MPRIS_OBJECT_PATH: &str = "/org/mpris/MediaPlayer2";
 const MPRIS_PLAYER_INTERFACE: &str = "org.mpris.MediaPlayer2.Player";
 const MPRIS_STATUS_PLAYING: &str = "Playing";
@@ -95,7 +95,7 @@ impl SystemActionExecutor {
         }
     }
 
-    /// Overrides the MPRIS post-trigger watch timeout (defaults to 300 s).
+    /// Overrides the MPRIS `Rapid Wake Window` watch timeout (defaults to 900 s).
     pub fn with_mpris_watch_timeout(mut self, timeout: Duration) -> Self {
         self.mpris_watch_timeout = timeout;
         self

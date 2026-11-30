@@ -16,10 +16,13 @@ use crate::ipc::protocol::{
 };
 use crate::logging::BiometricLogContext;
 use crate::sleep_engine::{
-    DetectorState, EngineConfig, EngineEvent, EngineOutput, GraceAbortReason, HrPacket,
-    ManualCloseError, SessionEndReason, SleepEngine, StreamDisconnected, StreamStatus,
+    DesktopActivity, DesktopActivityKind, DetectorState, EngineConfig, EngineEvent, EngineOutput,
+    GraceAbortReason, GraceOutcome, GraceResult, HrPacket, ManualCloseError, SessionEndReason,
+    SleepEngine, StreamDisconnected, StreamStatus,
 };
 use crate::storage::{CloseSessionRequest, OpenSessionRequest, StorageError};
+
+const DESKTOP_ACTIVITY_DEBOUNCE_MS: i64 = 3_000;
 
 struct MonitoringContext {
     core: Arc<DaemonCore>,
@@ -33,6 +36,7 @@ struct MonitoringContext {
     raw_seq: u32,
     pending_raw: Vec<(u32, HrPacket)>,
     last_event_ts_ms: Option<i64>,
+    last_desktop_activity_ms: Option<i64>,
 }
 
 impl MonitoringContext {
@@ -61,6 +65,7 @@ impl MonitoringContext {
             raw_seq: 0,
             pending_raw: Vec::new(),
             last_event_ts_ms: None,
+            last_desktop_activity_ms: None,
         }
     }
 
@@ -241,6 +246,10 @@ impl MonitoringContext {
                     &rr_u16,
                 );
 
+                if self.engine.state() == DetectorState::Sleeping {
+                    self.core.cancel_rapid_wake_if_expired(packet.ts_ms);
+                }
+
                 let outputs = self
                     .engine
                     .handle_event(EngineEvent::HrPacket(packet.clone()));
@@ -328,11 +337,13 @@ impl MonitoringContext {
     }
 
     fn abort_active_session(&mut self, wipe_all: bool) {
+        self.core.cancel_rapid_wake_watch();
         self.active_session_id = None;
         self.epoch_seq = 0;
         self.raw_seq = 0;
         self.pending_raw.clear();
         self.last_event_ts_ms = None;
+        self.last_desktop_activity_ms = None;
         if wipe_all {
             self.wearable_cache.clear();
             self.active_wearable_id = None;
@@ -385,6 +396,59 @@ impl MonitoringContext {
         let wearable_id = self.active_wearable_id.clone().unwrap_or_default();
         let outputs = self.engine.check_gap_timeout(now_ms);
         self.process_outputs(&wearable_id, outputs).await;
+    }
+
+    async fn handle_desktop_activity_signal(&mut self) {
+        let now_ms = self.core.clock.now_utc().timestamp_millis();
+        let in_rapid_wake = self.core.is_in_rapid_wake_window(now_ms);
+        if !in_rapid_wake
+            && !matches!(
+                self.engine.state(),
+                DetectorState::Monitoring | DetectorState::Candidate | DetectorState::Sleeping
+            )
+        {
+            return;
+        }
+        if let Some(prev_ms) = self.last_desktop_activity_ms
+            && now_ms.saturating_sub(prev_ms) < DESKTOP_ACTIVITY_DEBOUNCE_MS
+        {
+            return;
+        }
+        self.last_desktop_activity_ms = Some(now_ms);
+
+        if let Some((s_id, w_id)) = self.core.try_consume_rapid_wake_fp_from_desktop(now_ms) {
+            tracing::info!(
+                "desktop user activity detected within 15-min Rapid Wake Window; recording FP"
+            );
+            if let Some(wearable_id) = self.active_wearable_id.clone() {
+                if matches!(
+                    self.engine.state(),
+                    DetectorState::Confirmed | DetectorState::Sleeping
+                ) {
+                    let outputs =
+                        self.engine
+                            .handle_event(EngineEvent::GraceOutcome(GraceOutcome {
+                                ts_ms: now_ms,
+                                outcome: GraceResult::PostTriggerRapidWake,
+                            }));
+                    self.process_outputs(&wearable_id, outputs).await;
+                }
+            } else {
+                self.core
+                    .set_detector_phase(DetectorState::Monitoring, Some(s_id), Some(w_id));
+            }
+            return;
+        }
+
+        let outputs = self
+            .engine
+            .handle_event(EngineEvent::DesktopActivity(DesktopActivity {
+                ts_ms: now_ms,
+                kind: DesktopActivityKind::UserInput,
+            }));
+        if let Some(wearable_id) = self.active_wearable_id.clone() {
+            self.process_outputs(&wearable_id, outputs).await;
+        }
     }
 
     async fn process_outputs(
@@ -450,7 +514,12 @@ impl MonitoringContext {
                         });
                     }
                 }
-                EngineOutput::StateChanged { to, ts_ms, .. } => {
+                EngineOutput::StateChanged {
+                    from, to, ts_ms, ..
+                } => {
+                    if from == DetectorState::Sleeping && to != DetectorState::Sleeping {
+                        self.core.cancel_rapid_wake_watch();
+                    }
                     self.core.sync_detector_and_deadline(
                         to,
                         self.active_session_id.clone(),
@@ -462,6 +531,7 @@ impl MonitoringContext {
                     }
                 }
                 EngineOutput::SessionEnded(summary) => {
+                    self.core.cancel_rapid_wake_watch();
                     let trigger_power = self.core.take_trigger_power_action();
                     let is_rapid = self.core.take_rapid_resume();
                     if let Some(sid) = self.active_session_id.take() {
@@ -578,6 +648,13 @@ async fn sleep_or_pending(deadline: Option<tokio::time::Instant>) {
     }
 }
 
+async fn recv_activity_or_pending(rx: &mut Option<mpsc::Receiver<()>>) -> Option<()> {
+    match rx.as_mut() {
+        Some(r) => r.recv().await,
+        None => std::future::pending().await,
+    }
+}
+
 pub(crate) async fn run_monitoring_loop(
     core: Arc<DaemonCore>,
     mut wearable_rx: mpsc::Receiver<WearableEvent>,
@@ -589,6 +666,13 @@ pub(crate) async fn run_monitoring_loop(
     let mut cal_rx = core.subscribe_calibration();
     let mut cfg_rx = core.subscribe_config();
     let mut ctx = MonitoringContext::new(core, initial_detection, initial_retention);
+    let mut activity_rx = match ctx.core.idle_probe.subscribe_activity().await {
+        Ok(rx) => Some(rx),
+        Err(err) => {
+            tracing::warn!(error = %err, "failed to subscribe to continuous desktop activity");
+            None
+        }
+    };
     let mut wearable_closed = false;
 
     loop {
@@ -626,6 +710,14 @@ pub(crate) async fn run_monitoring_loop(
             _ = sleep_or_pending(gap_deadline) => {
                 let now_ms = ctx.core.clock.now_utc().timestamp_millis();
                 ctx.check_gap_timeout(now_ms).await;
+            }
+            maybe_act = recv_activity_or_pending(&mut activity_rx) => {
+                match maybe_act {
+                    Some(()) => ctx.handle_desktop_activity_signal().await,
+                    None => {
+                        activity_rx = None;
+                    }
+                }
             }
             ev_opt = wearable_rx.recv(), if !wearable_closed => {
                 match ev_opt {
