@@ -20,11 +20,11 @@ use tokio::task::JoinHandle;
 use crate::actions::traits::{ActionExecutor, Notifier};
 use crate::config::{CliOverrides, LoadedConfig};
 use crate::idle::IdleProbe;
-use crate::ipc::protocol::{ErrorPayload, SessionEndResponse};
+use crate::ipc::protocol::{ErrorPayload, SessionEndResponse, SettleResponse};
 use crate::ipc::pubsub::EventBroker;
 use crate::ipc::server::handle_connection;
 use crate::paths::{EnvSource, ResolvedPaths, ensure_private_dir};
-use crate::sleep_engine::GraceOutcome;
+use crate::sleep_engine::{GraceOutcome, SettlingControlAction};
 use crate::storage::{PersistenceWorker, StorageError, db_path_in_data_dir, lock_path_in_data_dir};
 
 pub use clock::{DaemonClock, SystemClock, VirtualClock};
@@ -58,6 +58,10 @@ pub enum EngineControlEvent {
     },
     ManualCloseSession {
         reply: oneshot::Sender<Result<SessionEndResponse, ErrorPayload>>,
+    },
+    SettlingControl {
+        action: SettlingControlAction,
+        reply: oneshot::Sender<Result<SettleResponse, ErrorPayload>>,
     },
     ActiveHoursEntered {
         ts_ms: i64,

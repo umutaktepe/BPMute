@@ -471,6 +471,34 @@ pub enum ManualCloseError {
     StreamingActive,
 }
 
+/// Minimum allowed runtime `Settling Window` duration in seconds (`1 min`).
+pub const MIN_SETTLING_CONTROL_SEC: u32 = 60;
+/// Maximum allowed runtime `Settling Window` duration in seconds (`60 min`).
+pub const MAX_SETTLING_CONTROL_SEC: u32 = 3_600;
+/// Default runtime `Settling Window` duration in seconds (`15 min`) when unconfigured.
+pub const DEFAULT_RUNTIME_SETTLING_SEC: u32 = 15 * 60;
+
+/// Runtime control action targeting an active `Monitoring Session`'s `Settling Window`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum SettlingControlAction {
+    Start { duration_sec: Option<u32> },
+    Extend { duration_sec: Option<u32> },
+    Skip,
+}
+
+/// Error conditions that reject runtime `Settling Window` control operations.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, thiserror::Error)]
+pub enum SettleControlError {
+    #[error("cannot {action} settling window while detector is in {state} state")]
+    InvalidState {
+        action: &'static str,
+        state: DetectorState,
+    },
+    #[error("no active settling window to {action}")]
+    NoActiveSettlingWindow { action: &'static str },
+}
+
 /// Reason the engine requested aborting an active `Grace Period`.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]

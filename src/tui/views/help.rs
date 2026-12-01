@@ -99,6 +99,11 @@ pub(crate) fn render_help(app: &TuiApp, area: Rect, buf: &mut Buffer, hit_map: &
             k("c / s        "),
             t("Cancel (I'm Awake FP) / Snooze (Grace Period, or Sleeping on Dashboard)"),
         ]),
+        Line::from(vec![
+            t("   "),
+            k("w / k        "),
+            t("Start/Extend or Skip Settling Window (active session on Dashboard)"),
+        ]),
         Line::from(""),
         Line::from(vec![h(" Wearables Tab:")]),
         Line::from(vec![

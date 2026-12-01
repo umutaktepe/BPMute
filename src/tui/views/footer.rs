@@ -194,7 +194,12 @@ pub(crate) fn render_footer(app: &TuiApp, area: Rect, buf: &mut Buffer, hit_map:
 
             match app.active_tab {
                 Tab::Dashboard => {
-                    writer.push_action("[d]", " Diagnostics", true, ClickTarget::ToggleDiagnostics);
+                    let diag_label = if area.width < 70 {
+                        " Diag"
+                    } else {
+                        " Diagnostics"
+                    };
+                    writer.push_action("[d]", diag_label, true, ClickTarget::ToggleDiagnostics);
                     writer.push_action("[p]", " Pause", connected, ClickTarget::OpenPausePopover);
                     if connected && app.session_close_deadline_ms.is_some() {
                         writer.push_action("[E]", " End Session", true, ClickTarget::EndSession);
@@ -205,6 +210,17 @@ pub(crate) fn render_footer(app: &TuiApp, area: Rect, buf: &mut Buffer, hit_map:
                     } else if app.can_recover_sleeping() {
                         writer.push_action("[c]", " I'm Awake", true, ClickTarget::CancelGrace);
                         writer.push_action("[s]", " Snooze", true, ClickTarget::SnoozeGrace);
+                    }
+                    if app.can_start_or_extend_settling() {
+                        let label = if app.is_settling_active() {
+                            " Extend"
+                        } else {
+                            " Settle"
+                        };
+                        writer.push_action("[w]", label, true, ClickTarget::SettleStartOrExtend);
+                    }
+                    if app.can_skip_settling() {
+                        writer.push_action("[k]", " Skip", true, ClickTarget::SettleSkip);
                     }
                     if connected && app.has_persistent_shift_alert() {
                         writer.push_action("[a]", " Accept Shift", true, ClickTarget::AcceptShift);

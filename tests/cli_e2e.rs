@@ -1306,3 +1306,176 @@ async fn test_status_cli_renders_settling_countdown_and_config_cli() {
 
     daemon.shutdown().await;
 }
+
+#[tokio::test(start_paused = true)]
+async fn test_cli_settle_start_extend_skip_validation_and_preconditions() {
+    use common::daemon::TestWearableSource;
+
+    let temp = TempDir::new().unwrap();
+    let env = MapEnv::new()
+        .with(
+            "XDG_CONFIG_HOME",
+            temp.path().join("cfg").display().to_string(),
+        )
+        .with(
+            "XDG_DATA_HOME",
+            temp.path().join("data").display().to_string(),
+        )
+        .with(
+            "XDG_RUNTIME_DIR",
+            temp.path().join("run").display().to_string(),
+        );
+
+    // 0. Clap rejects mutually exclusive combinations.
+    assert!(Cli::try_parse_from(["bpmute", "settle", "10m", "--skip"]).is_err());
+    assert!(Cli::try_parse_from(["bpmute", "settle", "--extend", "10m", "--skip"]).is_err());
+    assert!(Cli::try_parse_from(["bpmute", "settle", "10m", "--extend", "5m"]).is_err());
+
+    // 1. Offline daemon returns ExitCode::DaemonOffline (3).
+    let (code_off, _, err_off) = run_inproc_cli(&["bpmute", "settle"], &env).await;
+    assert_eq!(code_off, ExitCode::DaemonOffline, "stderr: {err_off}");
+
+    // 2. Invalid durations fail with UsageOrConfigError (2).
+    for args in [
+        vec!["bpmute", "settle", "30s"],
+        vec!["bpmute", "settle", "90m"],
+        vec!["bpmute", "settle", "until-morning"],
+        vec!["bpmute", "settle", "--extend", "0m"],
+        vec!["bpmute", "settle", "--extend", "61m"],
+    ] {
+        let (code, _, err) = run_inproc_cli(&args, &env).await;
+        assert_eq!(
+            code,
+            ExitCode::UsageOrConfigError,
+            "expected UsageOrConfigError for {args:?}, stderr: {err}"
+        );
+    }
+
+    // 3. Start daemon and verify Idle preconditions.
+    let paths = ResolvedPaths::resolve(None, None, None, &env).unwrap();
+    let loaded = LoadedConfig::load(&paths.config_file, &env, &CliOverrides::default()).unwrap();
+    let t0_utc = Utc.with_ymd_and_hms(2026, 11, 22, 23, 0, 0).unwrap();
+    let t0 = t0_utc.timestamp_millis();
+    let clock = Arc::new(VirtualClock::starting_at(t0_utc));
+    let (source, wearable_tx) = TestWearableSource::new();
+    let daemon = DaemonHandle::spawn(
+        DaemonOptions::for_testing(paths.clone(), loaded, Arc::new(env.clone()), clock)
+            .with_wearable_source(Arc::new(source)),
+    )
+    .await
+    .unwrap();
+
+    let (code_idle, _, err_idle) = run_inproc_cli(&["bpmute", "settle"], &env).await;
+    assert_eq!(
+        code_idle,
+        ExitCode::PreconditionConflict,
+        "stderr: {err_idle}"
+    );
+
+    let wearable = WearableDescriptor {
+        mac: "AA:BB:CC:DD:EE:66".to_string(),
+        address_type: "public".to_string(),
+        alias: Some("CLI Band".to_string()),
+        advertised_name: Some("Polar H10".to_string()),
+        supports_rr: true,
+        supports_contact: true,
+    };
+
+    let mut sub = IpcClient::connect(&paths.socket_path).await.unwrap();
+    sub.request("daemon.subscribe", serde_json::json!({}))
+        .await
+        .unwrap();
+    let _snap = sub.next_event().await.unwrap();
+
+    wearable_tx
+        .send(WearableEvent::StreamState {
+            wearable: wearable.clone(),
+            state: StreamState {
+                ts_ms: t0,
+                status: StreamStatus::Streaming,
+            },
+        })
+        .await
+        .unwrap();
+    loop {
+        let ev = sub.next_event().await.unwrap();
+        if ev.event == "SessionStarted" {
+            break;
+        }
+    }
+
+    // Skip when inactive -> PreconditionConflict (4).
+    let (code_skip_inactive, _, _) = run_inproc_cli(&["bpmute", "settle", "--skip"], &env).await;
+    assert_eq!(code_skip_inactive, ExitCode::PreconditionConflict);
+
+    // Start with default duration (15m).
+    let (code_start, out_start, err_start) = run_inproc_cli(&["bpmute", "settle"], &env).await;
+    assert_eq!(code_start, ExitCode::Success, "stderr: {err_start}");
+    assert!(
+        out_start.contains("15m 0s"),
+        "expected 15m 0s in stdout: {out_start}"
+    );
+
+    // Extend by 10m -> 25m 0s.
+    let (code_ext, out_ext, err_ext) =
+        run_inproc_cli(&["bpmute", "settle", "--extend", "10m"], &env).await;
+    assert_eq!(code_ext, ExitCode::Success, "stderr: {err_ext}");
+    assert!(
+        out_ext.contains("25m 0s"),
+        "expected 25m 0s in stdout: {out_ext}"
+    );
+
+    // Extend by 50m -> clamped to 60m 0s.
+    let (code_clamp, out_clamp, err_clamp) =
+        run_inproc_cli(&["bpmute", "settle", "--extend", "50m"], &env).await;
+    assert_eq!(code_clamp, ExitCode::Success, "stderr: {err_clamp}");
+    assert!(
+        out_clamp.contains("60m 0s"),
+        "expected 60m 0s clamped in stdout: {out_clamp}"
+    );
+
+    // Skip clears settling_remaining.
+    let (code_skip, out_skip, err_skip) =
+        run_inproc_cli(&["bpmute", "settle", "--skip"], &env).await;
+    assert_eq!(code_skip, ExitCode::Success, "stderr: {err_skip}");
+    assert!(
+        out_skip.to_ascii_lowercase().contains("skip"),
+        "unexpected skip stdout: {out_skip}"
+    );
+
+    let (code_st, out_st, _) = run_inproc_cli(&["bpmute", "status"], &env).await;
+    assert_eq!(code_st, ExitCode::Success);
+    assert!(!out_st.contains("settling_remaining:"));
+
+    // Complete Warmup, enter Candidate, and run `bpmute settle 10m` to cancel Candidate back to Monitoring.
+    tokio::time::advance(Duration::from_secs(500)).await;
+    let next_ts =
+        common::daemon::complete_warmup_and_wait(&wearable_tx, &wearable, &mut sub, t0 + 1_000)
+            .await;
+    common::daemon::send_sleep_descent_stream(&wearable_tx, &wearable, next_ts, 420, 72.0, 56.0)
+        .await;
+    tokio::time::advance(Duration::from_secs(420)).await;
+    loop {
+        let ev = sub.next_event().await.unwrap();
+        if ev.event == "StateChanged" && ev.data["monitoring_state"] == "Candidate" {
+            break;
+        }
+    }
+
+    let (code_cand, out_cand, err_cand) = run_inproc_cli(&["bpmute", "settle", "10m"], &env).await;
+    assert_eq!(code_cand, ExitCode::Success, "stderr: {err_cand}");
+    assert!(
+        out_cand.contains("10m 0s"),
+        "expected 10m 0s in stdout: {out_cand}"
+    );
+
+    let (code_st2, out_st2, _) = run_inproc_cli(&["bpmute", "status"], &env).await;
+    assert_eq!(code_st2, ExitCode::Success);
+    assert!(
+        out_st2.contains("state: Monitoring") && out_st2.contains("settling_remaining: 10m 0s"),
+        "expected Monitoring + 10m 0s settling_remaining:\n{out_st2}"
+    );
+
+    drop(sub);
+    daemon.shutdown().await;
+}

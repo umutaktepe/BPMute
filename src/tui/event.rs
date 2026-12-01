@@ -5,7 +5,7 @@ use crate::config::{ClockTime, Config, ConfigPatch, PatchField};
 use crate::ipc::protocol::{
     DaemonAlert, DaemonStatus, DiscoveredWearable, EnrollAuthResponseParams,
     EnrolledWearableStatus, EnrollmentUpdateEvent, EpochUpdateEvent, GraceTickEvent, HrSampleEvent,
-    PauseParams, SessionDiscardedEvent, SessionStartedEvent, SnapshotEvent,
+    PauseParams, SessionDiscardedEvent, SessionStartedEvent, SettleParams, SnapshotEvent,
 };
 use crate::replay::TraceFormat;
 use crate::storage::{SessionFullDetail, SessionListEntry, StorageStats};
@@ -69,6 +69,7 @@ pub enum TuiCommand {
     Resume,
     CancelGrace,
     SnoozeGrace(Option<u32>),
+    SettleControl(SettleParams),
     EnrollStart(Option<u32>),
     EnrollSelect {
         address: String,

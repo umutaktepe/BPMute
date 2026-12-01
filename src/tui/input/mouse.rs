@@ -19,6 +19,10 @@ impl TuiApp {
                     }
                     ClickTarget::CancelGrace => Some(TuiCommand::CancelGrace),
                     ClickTarget::SnoozeGrace => Some(TuiCommand::SnoozeGrace(None)),
+                    ClickTarget::SettleStartOrExtend => self
+                        .can_start_or_extend_settling()
+                        .then(|| self.settle_start_or_extend_cmd()),
+                    ClickTarget::SettleSkip => self.can_skip_settling().then(Self::settle_skip_cmd),
                     ClickTarget::ToggleDiagnostics => self.toggle_diagnostics(),
                     ClickTarget::OpenPausePopover => self.open_pause_popover(),
                     ClickTarget::AcceptShift => (self.daemon_connected

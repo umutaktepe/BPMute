@@ -12,9 +12,13 @@ use crate::ipc::protocol::{
     MAX_IPC_EPOCHS_PER_FRAME, PROTOCOL_VERSION, PauseParams, SessionDeleteParams,
     SessionDeleteResponse, SessionEpochsParams, SessionExportTraceParams,
     SessionExportTraceResponse, SessionGetParams, SessionListParams, SetDryRunParams,
-    SetFeedbackParams, SetSeedParams, SnoozeGraceParams, SnoozeGraceResponse, TestTriggerParams,
-    TestTriggerResponse, WearableConnectParams, WearableConnectResponse, WearableListResponse,
-    WearableMutationResponse, WearableRenameParams, WearableUnenrollParams, error_codes,
+    SetFeedbackParams, SetSeedParams, SettleAction, SettleParams, SnoozeGraceParams,
+    SnoozeGraceResponse, TestTriggerParams, TestTriggerResponse, WearableConnectParams,
+    WearableConnectResponse, WearableListResponse, WearableMutationResponse, WearableRenameParams,
+    WearableUnenrollParams, error_codes,
+};
+use crate::sleep_engine::{
+    MAX_SETTLING_CONTROL_SEC, MIN_SETTLING_CONTROL_SEC, SettlingControlAction,
 };
 use crate::storage::{ImportMode, SetFeedbackRequest, WearableDescriptor};
 
@@ -87,6 +91,58 @@ impl DaemonCore {
                     test_trigger_started: true,
                     grace_period_sec: eff_sec,
                 })
+            }
+            "monitor.settle" => {
+                let parsed: SettleParams = serde_json::from_value(params).map_err(|e| {
+                    ipc_err(
+                        error_codes::INVALID_PARAMS,
+                        format!("invalid monitor.settle params: {e}"),
+                    )
+                })?;
+                if parsed.action == SettleAction::Skip && parsed.duration_sec.is_some() {
+                    return Err(ipc_err(
+                        error_codes::INVALID_PARAMS,
+                        "duration_sec is not valid with action = \"skip\"",
+                    ));
+                }
+                if let Some(sec) = parsed.duration_sec
+                    && !(MIN_SETTLING_CONTROL_SEC..=MAX_SETTLING_CONTROL_SEC).contains(&sec)
+                {
+                    return Err(ipc_err(
+                        error_codes::INVALID_PARAMS,
+                        format!(
+                            "duration_sec must be within {MIN_SETTLING_CONTROL_SEC}..={MAX_SETTLING_CONTROL_SEC} seconds (1..=60 min)"
+                        ),
+                    ));
+                }
+                let action = match parsed.action {
+                    SettleAction::Start => SettlingControlAction::Start {
+                        duration_sec: parsed.duration_sec,
+                    },
+                    SettleAction::Extend => SettlingControlAction::Extend {
+                        duration_sec: parsed.duration_sec,
+                    },
+                    SettleAction::Skip => SettlingControlAction::Skip,
+                };
+                let (tx, rx) = tokio::sync::oneshot::channel();
+                if self
+                    .engine_ctrl_tx
+                    .send(crate::daemon::EngineControlEvent::SettlingControl { action, reply: tx })
+                    .await
+                    .is_err()
+                {
+                    return Err(ipc_err(
+                        error_codes::INTERNAL_ERROR,
+                        "daemon engine loop is not running",
+                    ));
+                }
+                let resp = rx.await.map_err(|_| {
+                    ipc_err(
+                        error_codes::INTERNAL_ERROR,
+                        "engine loop dropped monitor.settle reply",
+                    )
+                })??;
+                serialize_json(resp)
             }
             "config.get" => {
                 let guard = self.inner.lock().expect("daemon state mutex poisoned");

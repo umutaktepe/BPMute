@@ -66,6 +66,17 @@ pub(super) async fn execute_command(
             )
             .await?;
         }
+        TuiCommand::SettleControl(params) => {
+            send_typed_op_request(
+                req_tx,
+                pending,
+                next_id,
+                "monitor.settle",
+                &params,
+                event_tx,
+            )
+            .await?;
+        }
         TuiCommand::EnrollStart(timeout) => {
             let params = EnrollStartParams {
                 timeout_sec: Some(timeout.unwrap_or(30)),

@@ -29,7 +29,7 @@ pub mod update;
 pub mod wearables;
 
 use data::run_data;
-use monitor::{run_cancel, run_snooze, run_test_trigger};
+use monitor::{run_cancel, run_settle, run_snooze, run_test_trigger};
 use sessions::{run_calibration, run_replay, run_sessions};
 use wearables::{run_enroll, run_wearables};
 
@@ -103,6 +103,21 @@ pub async fn execute_cli<WOut: Write, WErr: Write>(
         Some(Command::Cancel) => run_cancel(&paths.socket_path, stdout, stderr).await,
         Some(Command::Snooze { duration }) => {
             run_snooze(&paths.socket_path, duration.as_deref(), stdout, stderr).await
+        }
+        Some(Command::Settle {
+            duration,
+            extend,
+            skip,
+        }) => {
+            run_settle(
+                &paths.socket_path,
+                duration.as_deref(),
+                extend.as_deref(),
+                skip,
+                stdout,
+                stderr,
+            )
+            .await
         }
         Some(Command::TestTrigger { grace_sec }) => {
             run_test_trigger(&paths.socket_path, grace_sec, stdout, stderr).await
@@ -297,11 +312,11 @@ async fn run_status<WOut: Write, WErr: Write>(
     }
 }
 
-fn format_remaining_countdown(deadline_ms: i64, now_ms: i64) -> String {
+pub(crate) fn format_remaining_countdown(deadline_ms: i64, now_ms: i64) -> String {
     format_close_countdown(remaining_countdown_sec(deadline_ms, now_ms))
 }
 
-async fn fetch_daemon_now_ms(client: &mut IpcClient) -> i64 {
+pub(crate) async fn fetch_daemon_now_ms(client: &mut IpcClient) -> i64 {
     if client.request("daemon.subscribe", json!({})).await.is_ok() {
         for _ in 0..8 {
             let Ok(ev) = client.next_event().await else {

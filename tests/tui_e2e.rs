@@ -5131,3 +5131,348 @@ fn test_tui_dashboard_renders_settling_countdown_across_viewports_and_ascii() {
         assert_eq!(app.settling_until_ms, None);
     }
 }
+
+#[test]
+fn test_tui_dashboard_settling_controls_key_mouse_eligibility_and_ascii() {
+    use bpmute::ipc::protocol::{SettleAction, SettleParams};
+
+    let server_now = 1_700_000_000_000i64;
+    let settling_until_ms = server_now + 900_000i64;
+
+    for (ascii, no_color) in [(false, false), (true, true)] {
+        let mut app = TuiApp::new(false, ascii, no_color);
+
+        // 1. Disconnected / Idle / Standby / Confirmed / Sleeping omit [w] and [k] and ignore keys.
+        for state in [
+            MonitoringState::Idle,
+            MonitoringState::Standby,
+            MonitoringState::Confirmed,
+            MonitoringState::Sleeping,
+        ] {
+            let mut status = make_daemon_status(ScheduleConfig::default());
+            status.monitoring_state = state;
+            app.handle_ipc(IpcEvent::Snapshot(Box::new(bpmute::ipc::SnapshotEvent {
+                status,
+                hr_ring_buffer: vec![],
+                alerts: vec![],
+                server_now_ms: Some(server_now),
+            })));
+            let mut terminal = Terminal::new(TestBackend::new(80, 24)).unwrap();
+            terminal
+                .draw(|f| app.render(f.area(), f.buffer_mut()))
+                .unwrap();
+            let out = buffer_to_string(terminal.backend().buffer());
+            assert!(
+                !out.contains("[w]") && !out.contains("[k]"),
+                "state {state} must not render [w]/[k]:\n{out}"
+            );
+            assert_eq!(
+                app.handle_event(TuiEvent::Key(key(KeyCode::Char('w')))),
+                None
+            );
+            assert_eq!(
+                app.handle_event(TuiEvent::Key(key(KeyCode::Char('k')))),
+                None
+            );
+        }
+
+        // 2. Monitoring without settling: shows [w] Settle, hides [k] Skip, emits Start on key & click.
+        let mut mon_status = make_daemon_status(ScheduleConfig::default());
+        mon_status.monitoring_state = MonitoringState::Monitoring;
+        mon_status.settling_until_ms = None;
+        app.handle_ipc(IpcEvent::StateChanged(mon_status.clone()));
+
+        let mut terminal = Terminal::new(TestBackend::new(80, 24)).unwrap();
+        terminal
+            .draw(|f| app.render(f.area(), f.buffer_mut()))
+            .unwrap();
+        let buf = terminal.backend().buffer().clone();
+        let out = buffer_to_string(&buf);
+        assert!(out.contains("[w] Settle"), "expected [w] Settle:\n{out}");
+        assert!(!out.contains("[k] Skip"), "unexpected [k] Skip:\n{out}");
+        if ascii {
+            assert!(out.is_ascii());
+        }
+
+        let cmd_w = app.handle_event(TuiEvent::Key(key(KeyCode::Char('w'))));
+        assert_eq!(
+            cmd_w,
+            Some(TuiCommand::SettleControl(SettleParams {
+                action: SettleAction::Start,
+                duration_sec: None,
+            }))
+        );
+        // No optimistic mutation before daemon StateChanged.
+        assert_eq!(app.settling_until_ms, None);
+        assert_eq!(
+            app.handle_event(TuiEvent::Key(key(KeyCode::Char('k')))),
+            None
+        );
+
+        let (w_col, w_row) = find_text_coords_in_row(&buf, 23, "[w] Settle").unwrap();
+        assert_eq!(
+            app.handle_event(mouse_left_click(w_col + 1, w_row)),
+            Some(TuiCommand::SettleControl(SettleParams {
+                action: SettleAction::Start,
+                duration_sec: None,
+            }))
+        );
+
+        // 3. Monitoring with active settling: shows [w] Extend and [k] Skip, works at 80x24 and 60x18.
+        let mut active_status = mon_status;
+        active_status.settling_until_ms = Some(settling_until_ms);
+        app.handle_ipc(IpcEvent::StateChanged(active_status.clone()));
+
+        for (w, h) in [(80, 24), (60, 18)] {
+            let mut t_vp = Terminal::new(TestBackend::new(w, h)).unwrap();
+            t_vp.draw(|f| app.render(f.area(), f.buffer_mut())).unwrap();
+            let vp_buf = t_vp.backend().buffer().clone();
+            let vp_out = buffer_to_string(&vp_buf);
+            if ascii {
+                assert!(
+                    vp_out.is_ascii(),
+                    "ASCII viewport {w}x{h} leaked unicode:\n{vp_out}"
+                );
+            }
+            assert!(
+                vp_out.contains("[w] Extend"),
+                "expected [w] Extend at {w}x{h}:\n{vp_out}"
+            );
+            assert!(
+                vp_out.contains("[k] Skip"),
+                "expected [k] Skip at {w}x{h}:\n{vp_out}"
+            );
+            let footer_row = h - 1;
+            let (ext_col, ext_row) = find_text_coords_in_row(&vp_buf, footer_row, "[w] Extend")
+                .unwrap_or_else(|| panic!("missing [w] Extend hit target at {w}x{h}:\n{vp_out}"));
+            assert_eq!(
+                app.handle_event(mouse_left_click(ext_col + 1, ext_row)),
+                Some(TuiCommand::SettleControl(SettleParams {
+                    action: SettleAction::Extend,
+                    duration_sec: None,
+                }))
+            );
+            let (skip_col, skip_row) = find_text_coords_in_row(&vp_buf, footer_row, "[k] Skip")
+                .unwrap_or_else(|| panic!("missing [k] Skip hit target at {w}x{h}:\n{vp_out}"));
+            assert_eq!(
+                app.handle_event(mouse_left_click(skip_col + 1, skip_row)),
+                Some(TuiCommand::SettleControl(SettleParams {
+                    action: SettleAction::Skip,
+                    duration_sec: None,
+                }))
+            );
+        }
+
+        // Elapsed settling_until_ms before StateChanged disables [k] Skip and reverts [w] to Settle.
+        let mut elapsed_status = active_status;
+        elapsed_status.settling_until_ms = Some(server_now);
+        app.handle_ipc(IpcEvent::StateChanged(elapsed_status));
+        terminal
+            .draw(|f| app.render(f.area(), f.buffer_mut()))
+            .unwrap();
+        let elapsed_out = buffer_to_string(terminal.backend().buffer());
+        assert!(elapsed_out.contains("[w] Settle"));
+        assert!(!elapsed_out.contains("[k] Skip"));
+        assert_eq!(
+            app.handle_event(TuiEvent::Key(key(KeyCode::Char('w')))),
+            Some(TuiCommand::SettleControl(SettleParams {
+                action: SettleAction::Start,
+                duration_sec: None,
+            }))
+        );
+        assert_eq!(
+            app.handle_event(TuiEvent::Key(key(KeyCode::Char('k')))),
+            None
+        );
+
+        // Restore active settling for 80x24 key checks.
+        let mut active_status2 = make_daemon_status(ScheduleConfig::default());
+        active_status2.monitoring_state = MonitoringState::Monitoring;
+        active_status2.settling_until_ms = Some(settling_until_ms);
+        app.handle_ipc(IpcEvent::StateChanged(active_status2));
+
+        terminal
+            .draw(|f| app.render(f.area(), f.buffer_mut()))
+            .unwrap();
+        assert_eq!(
+            app.handle_event(TuiEvent::Key(key(KeyCode::Char('w')))),
+            Some(TuiCommand::SettleControl(SettleParams {
+                action: SettleAction::Extend,
+                duration_sec: None,
+            }))
+        );
+        assert_eq!(
+            app.handle_event(TuiEvent::Key(key(KeyCode::Char('k')))),
+            Some(TuiCommand::SettleControl(SettleParams {
+                action: SettleAction::Skip,
+                duration_sec: None,
+            }))
+        );
+
+        // 4. Candidate shows [w] Settle (not [k] Skip) and emits Start.
+        let mut cand_status = make_daemon_status(ScheduleConfig::default());
+        cand_status.monitoring_state = MonitoringState::Candidate;
+        app.handle_ipc(IpcEvent::StateChanged(cand_status));
+        terminal
+            .draw(|f| app.render(f.area(), f.buffer_mut()))
+            .unwrap();
+        let cand_out = buffer_to_string(terminal.backend().buffer());
+        assert!(cand_out.contains("[w] Settle"));
+        assert!(!cand_out.contains("[k] Skip"));
+        assert_eq!(
+            app.handle_event(TuiEvent::Key(key(KeyCode::Char('w')))),
+            Some(TuiCommand::SettleControl(SettleParams {
+                action: SettleAction::Start,
+                duration_sec: None,
+            }))
+        );
+    }
+}
+
+#[tokio::test(start_paused = true)]
+async fn test_real_socket_tui_dashboard_settling_start_extend_skip_and_candidate_cancel_e2e() {
+    use bpmute::daemon::{DaemonHandle, DaemonOptions, VirtualClock, WearableEvent};
+    use bpmute::sleep_engine::{StreamState, StreamStatus};
+    use bpmute::storage::WearableDescriptor;
+    use chrono::TimeZone;
+    use common::daemon::TestWearableSource;
+
+    let temp = TempDir::new().unwrap();
+    let (paths, env) = make_test_paths(&temp);
+    let loaded = LoadedConfig::load(&paths.config_file, &env, &CliOverrides::default()).unwrap();
+
+    let t0_dt = chrono::Utc
+        .with_ymd_and_hms(2026, 11, 23, 23, 0, 0)
+        .unwrap();
+    let t0 = t0_dt.timestamp_millis();
+    let clock = std::sync::Arc::new(VirtualClock::starting_at(t0_dt));
+    let (source, w_tx) = TestWearableSource::new();
+    let daemon = DaemonHandle::spawn(
+        DaemonOptions::for_testing(paths.clone(), loaded, std::sync::Arc::new(env), clock)
+            .with_wearable_source(std::sync::Arc::new(source)),
+    )
+    .await
+    .unwrap();
+
+    let (mut app, mut event_rx, cmd_tx, shutdown_tx, bridge_task) =
+        spawn_tui_bridge_session_with_cmds(&paths.socket_path);
+    wait_for_app_state_with_cmds(&mut app, &mut event_rx, Some(&cmd_tx), |a| {
+        a.daemon_connected
+    })
+    .await;
+
+    // 0. Real-socket OpCompleted error feedback when monitor.settle is rejected in Idle.
+    cmd_tx
+        .send(TuiCommand::SettleControl(
+            bpmute::ipc::protocol::SettleParams {
+                action: bpmute::ipc::protocol::SettleAction::Skip,
+                duration_sec: None,
+            },
+        ))
+        .await
+        .unwrap();
+    wait_for_app_state_with_budget(&mut app, &mut event_rx, Some(&cmd_tx), 5000, |a| {
+        a.op_feedback
+            .as_ref()
+            .is_some_and(|fb| fb.is_error && fb.message.to_ascii_lowercase().contains("idle"))
+    })
+    .await;
+
+    let desc = WearableDescriptor {
+        mac: "AA:BB:CC:DD:EE:67".to_string(),
+        address_type: "public".to_string(),
+        alias: Some("TUI Settle Band".to_string()),
+        advertised_name: Some("Polar H10".to_string()),
+        supports_rr: true,
+        supports_contact: true,
+    };
+
+    w_tx.send(WearableEvent::StreamState {
+        wearable: desc.clone(),
+        state: StreamState {
+            ts_ms: t0,
+            status: StreamStatus::Streaming,
+        },
+    })
+    .await
+    .unwrap();
+
+    wait_for_app_state_with_budget(&mut app, &mut event_rx, Some(&cmd_tx), 5000, |a| {
+        a.monitoring_state == MonitoringState::Warmup
+    })
+    .await;
+
+    // 1. Press 'w' -> starts 15m settling window over real IPC socket.
+    let cmd_start = app
+        .handle_event(TuiEvent::Key(key(KeyCode::Char('w'))))
+        .unwrap();
+    cmd_tx.send(cmd_start).await.unwrap();
+    wait_for_app_state_with_budget(&mut app, &mut event_rx, Some(&cmd_tx), 5000, |a| {
+        a.settling_until_ms == Some(t0 + 15 * 60_000)
+    })
+    .await;
+
+    // 2. Click [w] Extend -> extends to t0 + 30m.
+    let mut terminal = Terminal::new(TestBackend::new(80, 24)).unwrap();
+    terminal
+        .draw(|f| app.render(f.area(), f.buffer_mut()))
+        .unwrap();
+    let buf = terminal.backend().buffer().clone();
+    let (ext_col, ext_row) = find_text_coords_in_row(&buf, 23, "[w] Extend").unwrap();
+    let cmd_ext = app
+        .handle_event(mouse_left_click(ext_col + 1, ext_row))
+        .unwrap();
+    cmd_tx.send(cmd_ext).await.unwrap();
+    wait_for_app_state_with_budget(&mut app, &mut event_rx, Some(&cmd_tx), 5000, |a| {
+        a.settling_until_ms == Some(t0 + 30 * 60_000)
+    })
+    .await;
+
+    // 3. Click [k] Skip -> clears settling_until_ms.
+    terminal
+        .draw(|f| app.render(f.area(), f.buffer_mut()))
+        .unwrap();
+    let buf2 = terminal.backend().buffer().clone();
+    let (skip_col, skip_row) = find_text_coords_in_row(&buf2, 23, "[k] Skip").unwrap();
+    let cmd_skip = app
+        .handle_event(mouse_left_click(skip_col + 1, skip_row))
+        .unwrap();
+    cmd_tx.send(cmd_skip).await.unwrap();
+    wait_for_app_state_with_budget(&mut app, &mut event_rx, Some(&cmd_tx), 5000, |a| {
+        a.settling_until_ms.is_none()
+    })
+    .await;
+
+    // 4. Advance through Warmup into Candidate, then press 'w' -> cancels Candidate back to Monitoring.
+    common::daemon::send_synthetic_wave_stream(
+        &w_tx,
+        &desc,
+        common::daemon::SyntheticStreamParams::warmup(t0 + 1_000),
+    )
+    .await;
+    tokio::time::advance(std::time::Duration::from_secs(500)).await;
+    wait_for_app_state_with_budget(&mut app, &mut event_rx, Some(&cmd_tx), 5000, |a| {
+        a.monitoring_state == MonitoringState::Monitoring
+    })
+    .await;
+
+    common::daemon::send_sleep_descent_stream(&w_tx, &desc, t0 + 501_000, 420, 72.0, 56.0).await;
+    tokio::time::advance(std::time::Duration::from_secs(420)).await;
+    wait_for_app_state_with_budget(&mut app, &mut event_rx, Some(&cmd_tx), 5000, |a| {
+        a.monitoring_state == MonitoringState::Candidate
+    })
+    .await;
+
+    let cmd_cand = app
+        .handle_event(TuiEvent::Key(key(KeyCode::Char('w'))))
+        .unwrap();
+    cmd_tx.send(cmd_cand).await.unwrap();
+    wait_for_app_state_with_budget(&mut app, &mut event_rx, Some(&cmd_tx), 5000, |a| {
+        a.monitoring_state == MonitoringState::Monitoring && a.settling_until_ms.is_some()
+    })
+    .await;
+
+    let _ = shutdown_tx.send(true);
+    let _ = bridge_task.await;
+    daemon.shutdown().await;
+}

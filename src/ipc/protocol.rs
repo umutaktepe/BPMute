@@ -243,6 +243,33 @@ pub struct TestTriggerResponse {
     pub grace_period_sec: u32,
 }
 
+/// Action requested on an active `Monitoring Session`'s `Settling Window`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum SettleAction {
+    Start,
+    Extend,
+    Skip,
+}
+
+/// Parameters accepted by `monitor.settle`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct SettleParams {
+    pub action: SettleAction,
+    #[serde(default)]
+    pub duration_sec: Option<u32>,
+}
+
+/// Typed response payload for `monitor.settle`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct SettleResponse {
+    pub action: SettleAction,
+    pub monitoring_state: MonitoringState,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub settling_until_ms: Option<i64>,
+}
+
 /// Parameters accepted by `alert.dismiss`.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]

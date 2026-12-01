@@ -17,6 +17,8 @@ pub(crate) enum ClickTarget {
     SelectTab(Tab),
     CancelGrace,
     SnoozeGrace,
+    SettleStartOrExtend,
+    SettleSkip,
     EndSession,
     ToggleDiagnostics,
     OpenPausePopover,

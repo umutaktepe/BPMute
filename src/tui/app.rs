@@ -717,6 +717,28 @@ impl TuiApp {
         self.daemon_connected && (self.grace_state.is_some() || self.can_recover_sleeping())
     }
 
+    pub(crate) fn is_settling_active(&self) -> bool {
+        self.settling_until_ms
+            .is_some_and(|until| self.current_daemon_now_ms() < until)
+    }
+
+    pub(crate) fn can_start_or_extend_settling(&self) -> bool {
+        self.daemon_connected
+            && matches!(
+                self.monitoring_state,
+                MonitoringState::Warmup | MonitoringState::Monitoring | MonitoringState::Candidate
+            )
+    }
+
+    pub(crate) fn can_skip_settling(&self) -> bool {
+        self.daemon_connected
+            && self.is_settling_active()
+            && matches!(
+                self.monitoring_state,
+                MonitoringState::Warmup | MonitoringState::Monitoring
+            )
+    }
+
     pub(crate) fn show_sleeping_recovery_banner(&self) -> bool {
         self.can_recover_sleeping()
             && self.active_tab == Tab::Dashboard

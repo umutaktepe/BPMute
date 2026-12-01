@@ -8,6 +8,7 @@ use super::app::{
 use super::event::TuiCommand;
 use super::trace::time_to_column;
 use crate::calibration::FeedbackVerdict;
+use crate::ipc::protocol::{SettleAction, SettleParams};
 
 mod modal;
 mod modal_actions;
@@ -99,7 +100,7 @@ impl TuiApp {
                 }
                 None
             }
-            KeyCode::Char('k') | KeyCode::Up => {
+            KeyCode::Char('k') | KeyCode::Up if self.active_tab != Tab::Dashboard => {
                 if self.active_tab == Tab::Wearables {
                     self.selected_wearable_idx = self.selected_wearable_idx.saturating_sub(1);
                 } else if self.active_tab == Tab::History {
@@ -152,6 +153,10 @@ impl TuiApp {
                 KeyCode::Char('s') if self.can_recover_sleeping() => {
                     Some(TuiCommand::SnoozeGrace(None))
                 }
+                KeyCode::Char('w') if self.can_start_or_extend_settling() => {
+                    Some(self.settle_start_or_extend_cmd())
+                }
+                KeyCode::Char('k') if self.can_skip_settling() => Some(Self::settle_skip_cmd()),
                 KeyCode::Char('e')
                     if self.daemon_connected && self.enrolled_wearables.is_empty() =>
                 {
@@ -215,6 +220,25 @@ impl TuiApp {
             },
             _ => None,
         }
+    }
+
+    pub(super) fn settle_start_or_extend_cmd(&self) -> TuiCommand {
+        let action = if self.is_settling_active() {
+            SettleAction::Extend
+        } else {
+            SettleAction::Start
+        };
+        TuiCommand::SettleControl(SettleParams {
+            action,
+            duration_sec: None,
+        })
+    }
+
+    pub(super) fn settle_skip_cmd() -> TuiCommand {
+        TuiCommand::SettleControl(SettleParams {
+            action: SettleAction::Skip,
+            duration_sec: None,
+        })
     }
 
     pub(super) fn select_history_session(&mut self, idx: usize) -> Option<TuiCommand> {

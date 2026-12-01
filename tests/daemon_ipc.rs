@@ -2445,3 +2445,248 @@ async fn test_settling_window_status_snapshot_and_live_config_reload() {
     drop(sub);
     daemon.shutdown().await;
 }
+
+#[tokio::test(start_paused = true)]
+async fn test_monitor_settle_ipc_start_extend_skip_candidate_cancel_and_preconditions() {
+    use bpmute::daemon::WearableEvent;
+    use bpmute::ipc::protocol::{
+        DaemonStatus, MonitoringState, SettleAction, SettleResponse, error_codes,
+    };
+    use bpmute::sleep_engine::{StreamState, StreamStatus};
+
+    let temp = TempDir::new().unwrap();
+    let paths = test_paths(&temp);
+    let env = MapEnv::new();
+    let t0_utc = Utc.with_ymd_and_hms(2026, 11, 21, 23, 0, 0).unwrap();
+    let t0 = t0_utc.timestamp_millis();
+
+    let (source, wearable_tx) = common::daemon::TestWearableSource::new();
+    let loaded = LoadedConfig::load(&paths.config_file, &env, &CliOverrides::default()).unwrap();
+    assert_eq!(loaded.config.detection.settling_window_min, 0);
+
+    let clock = std::sync::Arc::new(VirtualClock::starting_at(t0_utc));
+    let daemon = DaemonHandle::spawn(
+        DaemonOptions::for_testing(paths.clone(), loaded, std::sync::Arc::new(env), clock)
+            .with_wearable_source(std::sync::Arc::new(source)),
+    )
+    .await
+    .unwrap();
+
+    let mut sub = IpcClient::connect(&paths.socket_path).await.unwrap();
+    sub.request("daemon.subscribe", json!({})).await.unwrap();
+    let _snap = sub.next_event().await.unwrap();
+
+    // 1. Idle rejects start/extend/skip with PRECONDITION_FAILED.
+    for action in ["start", "extend", "skip"] {
+        let err = sub
+            .request("monitor.settle", json!({ "action": action }))
+            .await
+            .unwrap_err();
+        assert!(
+            err.to_string().contains(error_codes::PRECONDITION_FAILED),
+            "expected PRECONDITION_FAILED for {action} in Idle, got: {err}"
+        );
+    }
+
+    // 2. Invalid params rejected with INVALID_PARAMS.
+    for bad_params in [
+        json!({ "action": "skip", "duration_sec": 600 }),
+        json!({ "action": "start", "duration_sec": 30 }),
+        json!({ "action": "extend", "duration_sec": 3601 }),
+    ] {
+        let err = sub
+            .request("monitor.settle", bad_params.clone())
+            .await
+            .unwrap_err();
+        assert!(
+            err.to_string().contains(error_codes::INVALID_PARAMS),
+            "expected INVALID_PARAMS for {bad_params}, got: {err}"
+        );
+    }
+
+    let wearable = WearableDescriptor {
+        mac: "AA:BB:CC:DD:EE:65".to_string(),
+        address_type: "public".to_string(),
+        alias: Some("Settle Band".to_string()),
+        advertised_name: Some("Polar H10".to_string()),
+        supports_rr: true,
+        supports_contact: true,
+    };
+
+    // 3. Start streaming into Warmup -> extend/skip fail (no active settling); start defaults to 15m.
+    wearable_tx
+        .send(WearableEvent::StreamState {
+            wearable: wearable.clone(),
+            state: StreamState {
+                ts_ms: t0,
+                status: StreamStatus::Streaming,
+            },
+        })
+        .await
+        .unwrap();
+    loop {
+        let ev = sub.next_event().await.unwrap();
+        if ev.event == "StateChanged" && ev.data["monitoring_state"] == "Warmup" {
+            break;
+        }
+    }
+
+    let err_extend = sub
+        .request("monitor.settle", json!({ "action": "extend" }))
+        .await
+        .unwrap_err();
+    assert!(
+        err_extend
+            .to_string()
+            .contains(error_codes::PRECONDITION_FAILED)
+    );
+    let err_skip = sub
+        .request("monitor.settle", json!({ "action": "skip" }))
+        .await
+        .unwrap_err();
+    assert!(
+        err_skip
+            .to_string()
+            .contains(error_codes::PRECONDITION_FAILED)
+    );
+
+    let resp_start: SettleResponse = serde_json::from_value(
+        sub.request("monitor.settle", json!({ "action": "start" }))
+            .await
+            .unwrap(),
+    )
+    .unwrap();
+    assert_eq!(resp_start.action, SettleAction::Start);
+    assert_eq!(resp_start.monitoring_state, MonitoringState::Warmup);
+    assert_eq!(resp_start.settling_until_ms, Some(t0 + 15 * 60_000));
+
+    loop {
+        let ev = sub.next_event().await.unwrap();
+        if ev.event == "StateChanged"
+            && ev.data["settling_until_ms"].as_i64() == Some(t0 + 15 * 60_000)
+        {
+            break;
+        }
+    }
+
+    // Extend by 50m -> clamped to 60m remaining from current daemon clock.
+    tokio::time::advance(Duration::from_secs(10)).await;
+    let t_extend = t0 + 10_000;
+    let resp_extend: SettleResponse = serde_json::from_value(
+        sub.request(
+            "monitor.settle",
+            json!({ "action": "extend", "duration_sec": 3000 }),
+        )
+        .await
+        .unwrap(),
+    )
+    .unwrap();
+    assert_eq!(resp_extend.action, SettleAction::Extend);
+    assert_eq!(resp_extend.settling_until_ms, Some(t_extend + 60 * 60_000));
+
+    loop {
+        let ev = sub.next_event().await.unwrap();
+        if ev.event == "StateChanged"
+            && ev.data["settling_until_ms"].as_i64() == Some(t_extend + 60 * 60_000)
+        {
+            break;
+        }
+    }
+
+    // Skip clears settling_until_ms immediately and publishes StateChanged.
+    let resp_skip: SettleResponse = serde_json::from_value(
+        sub.request("monitor.settle", json!({ "action": "skip" }))
+            .await
+            .unwrap(),
+    )
+    .unwrap();
+    assert_eq!(resp_skip.action, SettleAction::Skip);
+    assert_eq!(resp_skip.settling_until_ms, None);
+    loop {
+        let ev = sub.next_event().await.unwrap();
+        if ev.event == "StateChanged" && ev.data.get("settling_until_ms").is_none() {
+            break;
+        }
+    }
+
+    // 4. Complete Warmup into Monitoring, descend into Candidate, and cancel Candidate via start.
+    tokio::time::advance(Duration::from_secs(500)).await;
+    let next_ts = common::daemon::complete_warmup_and_wait(
+        &wearable_tx,
+        &wearable,
+        &mut sub,
+        t_extend + 1_000,
+    )
+    .await;
+
+    common::daemon::send_sleep_descent_stream(&wearable_tx, &wearable, next_ts, 420, 72.0, 56.0)
+        .await;
+    tokio::time::advance(Duration::from_secs(420)).await;
+    loop {
+        let ev = sub.next_event().await.unwrap();
+        if ev.event == "StateChanged" && ev.data["monitoring_state"] == "Candidate" {
+            break;
+        }
+    }
+
+    let now_cand_ms = t0 + 930_000;
+    let resp_cand: SettleResponse = serde_json::from_value(
+        sub.request(
+            "monitor.settle",
+            json!({ "action": "start", "duration_sec": 600 }),
+        )
+        .await
+        .unwrap(),
+    )
+    .unwrap();
+    assert_eq!(resp_cand.monitoring_state, MonitoringState::Monitoring);
+    assert_eq!(resp_cand.settling_until_ms, Some(now_cand_ms + 600_000));
+
+    loop {
+        let ev = sub.next_event().await.unwrap();
+        if ev.event == "StateChanged"
+            && ev.data["monitoring_state"] == "Monitoring"
+            && ev.data["settling_until_ms"].as_i64() == Some(now_cand_ms + 600_000)
+        {
+            break;
+        }
+    }
+    let status_after: DaemonStatus =
+        serde_json::from_value(sub.request("daemon.status", json!({})).await.unwrap()).unwrap();
+    assert_eq!(status_after.monitoring_state, MonitoringState::Monitoring);
+    assert_eq!(status_after.settling_until_ms, Some(now_cand_ms + 600_000));
+
+    // Skip and drive to Confirmed -> monitor.settle returns PRECONDITION_FAILED.
+    sub.request("monitor.settle", json!({ "action": "skip" }))
+        .await
+        .unwrap();
+    common::daemon::send_sleep_descent_stream(
+        &wearable_tx,
+        &wearable,
+        now_cand_ms + 1_000,
+        900,
+        62.0,
+        51.0,
+    )
+    .await;
+    loop {
+        let ev = sub.next_event().await.unwrap();
+        if ev.event == "StateChanged" && ev.data["monitoring_state"] == "Confirmed" {
+            break;
+        }
+    }
+    let err_conf = sub
+        .request("monitor.settle", json!({ "action": "start" }))
+        .await
+        .unwrap_err();
+    assert!(
+        err_conf
+            .to_string()
+            .contains(error_codes::PRECONDITION_FAILED)
+    );
+
+    // Cleanly close via grace cancel + shutdown.
+    let _ = sub.request("monitor.cancel_grace", json!({})).await;
+    drop(sub);
+    daemon.shutdown().await;
+}

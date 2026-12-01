@@ -26,9 +26,10 @@ pub mod types;
 
 pub use state_machine::SleepEngine;
 pub use types::{
-    CalibrationMaturity, CalibrationPriors, ContactStatus, DesktopActivity, DesktopActivityKind,
-    DetectorState, EngineConfig, EngineEvent, EngineOutput, Epoch, EpochFeatures, GapTier,
-    GraceAbortReason, GraceOutcome, GraceResult, HrPacket, ManualCloseError, PresetParams,
-    SessionEndReason, SessionSummary, StreamDisconnectReason, StreamDisconnected, StreamState,
-    StreamStatus, WearableFloor,
+    CalibrationMaturity, CalibrationPriors, ContactStatus, DEFAULT_RUNTIME_SETTLING_SEC,
+    DesktopActivity, DesktopActivityKind, DetectorState, EngineConfig, EngineEvent, EngineOutput,
+    Epoch, EpochFeatures, GapTier, GraceAbortReason, GraceOutcome, GraceResult, HrPacket,
+    MAX_SETTLING_CONTROL_SEC, MIN_SETTLING_CONTROL_SEC, ManualCloseError, PresetParams,
+    SessionEndReason, SessionSummary, SettleControlError, SettlingControlAction,
+    StreamDisconnectReason, StreamDisconnected, StreamState, StreamStatus, WearableFloor,
 };

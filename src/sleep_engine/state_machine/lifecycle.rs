@@ -9,8 +9,10 @@ use crate::sleep_engine::state_machine::{
     SHORT_GAP_MAX_MS, SleepEngine, WARMUP_EPOCHS_CALIBRATED, WARMUP_EPOCHS_COLD_OR_LEARNING,
 };
 use crate::sleep_engine::types::{
-    CalibrationMaturity, CalibrationPriors, DetectorState, EngineOutput, GapTier, GraceResult,
-    ManualCloseError, PresetParams, SessionEndReason, SessionSummary, WearableFloor,
+    CalibrationMaturity, CalibrationPriors, DEFAULT_RUNTIME_SETTLING_SEC, DetectorState,
+    EngineOutput, GapTier, GraceResult, MAX_SETTLING_CONTROL_SEC, MIN_SETTLING_CONTROL_SEC,
+    ManualCloseError, PresetParams, SessionEndReason, SessionSummary, SettleControlError,
+    SettlingControlAction, WearableFloor,
 };
 
 impl SleepEngine {
@@ -57,6 +59,110 @@ impl SleepEngine {
         let mut outputs = Vec::new();
         self.close_session(gap.started_ms, SessionEndReason::ManualClose, &mut outputs);
         Ok(outputs)
+    }
+
+    /// Applies a runtime `Settling Window` control action (`start`, `extend`, or `skip`) at `ts_ms`.
+    pub fn apply_settling_control(
+        &mut self,
+        ts_ms: i64,
+        action: SettlingControlAction,
+    ) -> Result<Vec<EngineOutput>, SettleControlError> {
+        let mut outputs = Vec::new();
+        let active_until = self.expire_stale_settling_if_elapsed(ts_ms);
+
+        match action {
+            SettlingControlAction::Start { duration_sec } => {
+                self.ensure_settle_start_or_extend_state("start")?;
+                let default_sec = if self.config.detection.settling_window_min > 0 {
+                    self.config.detection.settling_window_min.saturating_mul(60)
+                } else {
+                    DEFAULT_RUNTIME_SETTLING_SEC
+                };
+                let eff_sec = duration_sec
+                    .unwrap_or(default_sec)
+                    .clamp(MIN_SETTLING_CONTROL_SEC, MAX_SETTLING_CONTROL_SEC);
+                let new_until = clamp_settling_until_ms(
+                    ts_ms,
+                    ts_ms.saturating_add(i64::from(eff_sec).saturating_mul(1000)),
+                );
+                self.cancel_candidate_for_settling(ts_ms, "settling window started", &mut outputs);
+                self.settling_until_ms = Some(new_until);
+            }
+            SettlingControlAction::Extend { duration_sec } => {
+                self.ensure_settle_start_or_extend_state("extend")?;
+                let current_until = active_until
+                    .ok_or(SettleControlError::NoActiveSettlingWindow { action: "extend" })?;
+                let add_ms = i64::from(duration_sec.unwrap_or(DEFAULT_RUNTIME_SETTLING_SEC))
+                    .saturating_mul(1000);
+                let new_until =
+                    clamp_settling_until_ms(ts_ms, current_until.saturating_add(add_ms));
+                self.cancel_candidate_for_settling(ts_ms, "settling window extended", &mut outputs);
+                self.settling_until_ms = Some(new_until);
+            }
+            SettlingControlAction::Skip => {
+                if !matches!(
+                    self.state,
+                    DetectorState::Warmup | DetectorState::Monitoring
+                ) {
+                    return Err(SettleControlError::InvalidState {
+                        action: "skip",
+                        state: self.state,
+                    });
+                }
+                if active_until.is_none() {
+                    return Err(SettleControlError::NoActiveSettlingWindow { action: "skip" });
+                }
+                self.settling_until_ms = None;
+                self.hmm.reset();
+            }
+        }
+
+        Ok(outputs)
+    }
+
+    fn expire_stale_settling_if_elapsed(&mut self, ts_ms: i64) -> Option<i64> {
+        let until = self.settling_until_ms?;
+        if matches!(
+            self.state,
+            DetectorState::Warmup | DetectorState::Monitoring
+        ) && ts_ms >= until
+        {
+            self.settling_until_ms = None;
+            self.hmm.reset();
+            None
+        } else {
+            Some(until)
+        }
+    }
+
+    fn ensure_settle_start_or_extend_state(
+        &self,
+        action: &'static str,
+    ) -> Result<(), SettleControlError> {
+        if matches!(
+            self.state,
+            DetectorState::Warmup | DetectorState::Monitoring | DetectorState::Candidate
+        ) {
+            Ok(())
+        } else {
+            Err(SettleControlError::InvalidState {
+                action,
+                state: self.state,
+            })
+        }
+    }
+
+    fn cancel_candidate_for_settling(
+        &mut self,
+        ts_ms: i64,
+        reason: &str,
+        outputs: &mut Vec<EngineOutput>,
+    ) {
+        if self.state == DetectorState::Candidate {
+            self.baseline.set_frozen(false);
+            let p_sleep = self.hmm.probs()[STATE_SLEEP_NREM];
+            self.return_to_monitoring(ts_ms, true, p_sleep, reason, outputs);
+        }
     }
 
     pub(super) fn begin_or_tighten_gap(&mut self, ts_ms: i64, window_ms: i64) {
@@ -617,4 +723,10 @@ impl SleepEngine {
         }
         outputs
     }
+}
+
+fn clamp_settling_until_ms(ts_ms: i64, candidate_ms: i64) -> i64 {
+    let min_until = ts_ms.saturating_add(i64::from(MIN_SETTLING_CONTROL_SEC) * 1000);
+    let max_until = ts_ms.saturating_add(i64::from(MAX_SETTLING_CONTROL_SEC) * 1000);
+    candidate_ms.clamp(min_until, max_until)
 }

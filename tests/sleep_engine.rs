@@ -4,8 +4,9 @@ use bpmute::config::{DetectionAdvancedConfig, DetectionConfig, Sensitivity};
 use bpmute::sleep_engine::{
     CalibrationMaturity, CalibrationPriors, ContactStatus, DesktopActivity, DesktopActivityKind,
     DetectorState, EngineConfig, EngineEvent, EngineOutput, Epoch, GapTier, GraceAbortReason,
-    GraceOutcome, GraceResult, HrPacket, SessionEndReason, SleepEngine, StreamDisconnectReason,
-    StreamDisconnected, StreamState, StreamStatus, WearableFloor,
+    GraceOutcome, GraceResult, HrPacket, SessionEndReason, SettleControlError,
+    SettlingControlAction, SleepEngine, StreamDisconnectReason, StreamDisconnected, StreamState,
+    StreamStatus, WearableFloor,
 };
 
 fn default_engine() -> SleepEngine {
@@ -4025,4 +4026,238 @@ fn settling_window_config_baseline_adaptation_hmm_reset_and_live_reload() {
         None,
         "settling_until_ms must clear once ts_ms >= settling_until_ms even during Warmup"
     );
+}
+
+#[test]
+fn runtime_settling_window_controls_start_extend_skip_and_preconditions() {
+    // 1. Idle rejects all settling controls.
+    let mut eng = default_engine();
+    assert!(matches!(
+        eng.apply_settling_control(0, SettlingControlAction::Start { duration_sec: None }),
+        Err(SettleControlError::InvalidState {
+            state: DetectorState::Idle,
+            ..
+        })
+    ));
+    assert!(matches!(
+        eng.apply_settling_control(
+            0,
+            SettlingControlAction::Extend {
+                duration_sec: Some(600)
+            }
+        ),
+        Err(SettleControlError::InvalidState {
+            state: DetectorState::Idle,
+            ..
+        })
+    ));
+    assert!(matches!(
+        eng.apply_settling_control(0, SettlingControlAction::Skip),
+        Err(SettleControlError::InvalidState {
+            state: DetectorState::Idle,
+            ..
+        })
+    ));
+
+    // 2. Standby rejects all settling controls.
+    eng.set_active_hours(false);
+    eng.handle_event(EngineEvent::StreamState(StreamState {
+        ts_ms: 1_000,
+        status: StreamStatus::Streaming,
+    }));
+    assert_eq!(eng.state(), DetectorState::Standby);
+    assert!(matches!(
+        eng.apply_settling_control(
+            2_000,
+            SettlingControlAction::Start {
+                duration_sec: Some(600)
+            }
+        ),
+        Err(SettleControlError::InvalidState {
+            state: DetectorState::Standby,
+            ..
+        })
+    ));
+    eng.force_close_session(3_000, SessionEndReason::StreamEnded);
+    eng.set_active_hours(true);
+
+    // 3. Warmup with settling_window_min == 0: Extend/Skip fail when inactive; Start uses 15m default.
+    let t0 = 10_000_i64;
+    eng.handle_event(EngineEvent::StreamState(StreamState {
+        ts_ms: t0,
+        status: StreamStatus::Streaming,
+    }));
+    assert_eq!(eng.state(), DetectorState::Warmup);
+    assert_eq!(eng.settling_until_ms(), None);
+    assert!(matches!(
+        eng.apply_settling_control(
+            t0 + 1_000,
+            SettlingControlAction::Extend { duration_sec: None }
+        ),
+        Err(SettleControlError::NoActiveSettlingWindow { .. })
+    ));
+    assert!(matches!(
+        eng.apply_settling_control(t0 + 1_000, SettlingControlAction::Skip),
+        Err(SettleControlError::NoActiveSettlingWindow { .. })
+    ));
+
+    let out_start = eng
+        .apply_settling_control(
+            t0 + 5_000,
+            SettlingControlAction::Start { duration_sec: None },
+        )
+        .expect("start allowed in Warmup");
+    assert!(out_start.is_empty());
+    assert_eq!(eng.settling_until_ms(), Some(t0 + 5_000 + 15 * 60_000));
+
+    // Extend in Warmup clamps to max 60m remaining from current ts_ms.
+    eng.apply_settling_control(
+        t0 + 10_000,
+        SettlingControlAction::Extend {
+            duration_sec: Some(50 * 60),
+        },
+    )
+    .expect("extend allowed in Warmup");
+    assert_eq!(eng.settling_until_ms(), Some(t0 + 10_000 + 60 * 60_000));
+
+    // Skip in Warmup clears settling_until_ms immediately.
+    eng.apply_settling_control(t0 + 15_000, SettlingControlAction::Skip)
+        .expect("skip allowed in Warmup when active");
+    assert_eq!(eng.settling_until_ms(), None);
+
+    // 4. Complete Warmup into Monitoring, enter Candidate, and verify Start cancels Candidate back to Monitoring.
+    let _ = push_calm_wake(&mut eng, (t0 / 1000) + 16, (t0 / 1000) + 520, 72.0, true);
+    let sec_after_warmup = (t0 / 1000) + 521;
+    assert_eq!(eng.state(), DetectorState::Monitoring);
+
+    let (_, cand_sec) = push_sleep_until_state(
+        &mut eng,
+        sec_after_warmup,
+        sec_after_warmup + 600,
+        72.0,
+        59.0,
+        true,
+        DetectorState::Candidate,
+    );
+    assert_eq!(eng.state(), DetectorState::Candidate);
+
+    let cancel_cand_ts = (cand_sec + 5) * 1000;
+    let out_cand_settle = eng
+        .apply_settling_control(
+            cancel_cand_ts,
+            SettlingControlAction::Start {
+                duration_sec: Some(20 * 60),
+            },
+        )
+        .expect("start allowed in Candidate and cancels back to Monitoring");
+    assert_eq!(eng.state(), DetectorState::Monitoring);
+    assert_eq!(eng.settling_until_ms(), Some(cancel_cand_ts + 20 * 60_000));
+    assert!(out_cand_settle.iter().any(|o| matches!(
+        o,
+        EngineOutput::StateChanged {
+            from: DetectorState::Candidate,
+            to: DetectorState::Monitoring,
+            ..
+        }
+    )));
+
+    // During active settling in Monitoring, reclining descent keeps baseline unfrozen and Candidate suppressed.
+    let mut settling_epochs = Vec::new();
+    for s in (cand_sec + 6)..=(cand_sec + 180) {
+        for o in eng.handle_event(EngineEvent::HrPacket(HrPacket {
+            ts_ms: s * 1000,
+            bpm: 60.0 + 0.3 * (s as f64 * 0.4).sin(),
+            rr_ms: vec![1000.0 + 20.0 * (s as f64 * 1.5).sin()],
+            contact_status: ContactStatus::Contact,
+        })) {
+            if let EngineOutput::EpochEmitted(ep) = o {
+                settling_epochs.push(ep);
+            }
+        }
+    }
+    assert_eq!(eng.state(), DetectorState::Monitoring);
+    assert!(
+        settling_epochs.iter().all(|ep| !ep.baseline_frozen),
+        "baseline must remain unfrozen during runtime settling"
+    );
+
+    // Skip in Monitoring clears settling_until_ms and resets HmmFilter to waking priors.
+    let skip_ts = (cand_sec + 181) * 1000;
+    eng.apply_settling_control(skip_ts, SettlingControlAction::Skip)
+        .expect("skip allowed in Monitoring when active");
+    assert_eq!(eng.settling_until_ms(), None);
+
+    let mut post_skip_epochs = Vec::new();
+    for s in (cand_sec + 182)..=(cand_sec + 215) {
+        for o in eng.handle_event(EngineEvent::HrPacket(HrPacket {
+            ts_ms: s * 1000,
+            bpm: 60.0 + 2.0 * (s as f64 * 0.2).sin(),
+            rr_ms: vec![1000.0 + 12.0 * (s as f64 * 1.5).sin()],
+            contact_status: ContactStatus::Contact,
+        })) {
+            if let EngineOutput::EpochEmitted(ep) = o {
+                post_skip_epochs.push(ep);
+            }
+        }
+    }
+    let first_post_skip = post_skip_epochs.first().expect("post-skip epoch emitted");
+    assert!(
+        first_post_skip.p_sleep < 0.50,
+        "HmmFilter must reset to waking prior on Skip, got {}",
+        first_post_skip.p_sleep
+    );
+
+    // 5. Stale/elapsed settling_until_ms (before next epoch arrives) clears lazily and rejects Extend/Skip.
+    let stale_start_ts = (cand_sec + 216) * 1000;
+    eng.apply_settling_control(
+        stale_start_ts,
+        SettlingControlAction::Start {
+            duration_sec: Some(60),
+        },
+    )
+    .expect("start 1m settling in Monitoring");
+    assert_eq!(eng.settling_until_ms(), Some(stale_start_ts + 60_000));
+    assert!(matches!(
+        eng.apply_settling_control(stale_start_ts + 60_000, SettlingControlAction::Skip),
+        Err(SettleControlError::NoActiveSettlingWindow { action: "skip" })
+    ));
+    assert_eq!(eng.settling_until_ms(), None);
+
+    // 6. Confirmed and Sleeping reject all settling controls.
+    let (_, conf_sec) = push_sleep_until_state(
+        &mut eng,
+        cand_sec + 216,
+        cand_sec + 1200,
+        60.0,
+        51.0,
+        true,
+        DetectorState::Confirmed,
+    );
+    assert_eq!(eng.state(), DetectorState::Confirmed);
+    assert!(matches!(
+        eng.apply_settling_control(
+            conf_sec * 1000,
+            SettlingControlAction::Start { duration_sec: None }
+        ),
+        Err(SettleControlError::InvalidState {
+            state: DetectorState::Confirmed,
+            ..
+        })
+    ));
+
+    eng.handle_event(EngineEvent::GraceOutcome(GraceOutcome {
+        ts_ms: (conf_sec + 30) * 1000,
+        outcome: GraceResult::Expired,
+    }));
+    assert_eq!(eng.state(), DetectorState::Sleeping);
+    assert!(matches!(
+        eng.apply_settling_control(
+            (conf_sec + 35) * 1000,
+            SettlingControlAction::Start { duration_sec: None }
+        ),
+        Err(SettleControlError::InvalidState {
+            state: DetectorState::Sleeping,
+            ..
+        })
+    ));
 }

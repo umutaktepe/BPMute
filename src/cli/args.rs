@@ -77,6 +77,18 @@ pub enum Command {
         /// Optional snooze duration (e.g. `30m`, `1h`); defaults to configured snooze duration.
         duration: Option<String>,
     },
+    /// Start, extend, or skip a `Settling Window` for the active `Monitoring Session`.
+    Settle {
+        /// Optional settling duration (e.g. `15m`, `30m`); defaults to configured or `15m`.
+        #[arg(value_name = "DURATION", conflicts_with_all = ["extend", "skip"])]
+        duration: Option<String>,
+        /// Extend the active `Settling Window` by duration (e.g. `10m`, `15m`).
+        #[arg(long, value_name = "DURATION", conflicts_with_all = ["duration", "skip"])]
+        extend: Option<String>,
+        /// Skip the active `Settling Window` immediately and reset HMM posteriors.
+        #[arg(long, conflicts_with_all = ["duration", "extend"])]
+        skip: bool,
+    },
     /// Exercise notifications and state transitions via a test trigger without executing Sleep Action Pipeline side effects.
     TestTrigger {
         /// Optional custom Grace Period duration in seconds (10–300 s).

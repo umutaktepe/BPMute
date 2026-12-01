@@ -11,14 +11,15 @@ use crate::daemon::EngineControlEvent;
 use crate::daemon::state::{DaemonCore, ipc_err, storage_to_ipc_err};
 use crate::daemon::wearable::{WearableDescriptor, WearableEvent};
 use crate::ipc::protocol::{
-    EpochUpdateEvent, ErrorPayload, HrSampleEvent, SessionDiscardedEvent, SessionDiscardedResponse,
-    SessionEndResponse, SessionStartedEvent, error_codes,
+    EpochUpdateEvent, ErrorPayload, HrSampleEvent, MonitoringState, SessionDiscardedEvent,
+    SessionDiscardedResponse, SessionEndResponse, SessionStartedEvent, SettleAction,
+    SettleResponse, error_codes,
 };
 use crate::logging::BiometricLogContext;
 use crate::sleep_engine::{
     DesktopActivity, DesktopActivityKind, DetectorState, EngineConfig, EngineEvent, EngineOutput,
     GraceAbortReason, GraceOutcome, GraceResult, HrPacket, ManualCloseError, SessionEndReason,
-    SleepEngine, StreamDisconnected, StreamStatus,
+    SettlingControlAction, SleepEngine, StreamDisconnected, StreamStatus,
 };
 use crate::storage::{CloseSessionRequest, OpenSessionRequest, StorageError};
 
@@ -316,6 +317,10 @@ impl MonitoringContext {
                 let res = self.manual_close_active_session().await;
                 let _ = reply.send(res);
             }
+            EngineControlEvent::SettlingControl { action, reply } => {
+                let res = self.handle_settling_control(action).await;
+                let _ = reply.send(res);
+            }
             EngineControlEvent::ActiveHoursEntered { ts_ms } => {
                 self.transition_active_hours_entered(ts_ms).await;
             }
@@ -359,6 +364,38 @@ impl MonitoringContext {
                 "session closure did not produce detail",
             )),
         }
+    }
+
+    async fn handle_settling_control(
+        &mut self,
+        action: SettlingControlAction,
+    ) -> Result<SettleResponse, ErrorPayload> {
+        let now_ms = self.core.clock.now_utc().timestamp_millis();
+        let ts_ms = now_ms.max(self.last_event_ts_ms.unwrap_or(now_ms));
+        let outputs = match self.engine.apply_settling_control(ts_ms, action) {
+            Ok(outputs) => outputs,
+            Err(err) => {
+                self.core.set_session_deadlines(
+                    self.engine.gap_deadline_ms(),
+                    self.engine.settling_until_ms(),
+                );
+                return Err(ipc_err(error_codes::PRECONDITION_FAILED, err.to_string()));
+            }
+        };
+
+        let wearable_id = self.active_wearable_id.clone().unwrap_or_default();
+        self.process_outputs(&wearable_id, outputs).await;
+
+        let ipc_action = match action {
+            SettlingControlAction::Start { .. } => SettleAction::Start,
+            SettlingControlAction::Extend { .. } => SettleAction::Extend,
+            SettlingControlAction::Skip => SettleAction::Skip,
+        };
+        Ok(SettleResponse {
+            action: ipc_action,
+            monitoring_state: MonitoringState::from(self.engine.state()),
+            settling_until_ms: self.engine.settling_until_ms(),
+        })
     }
 
     fn abort_active_session(&mut self, wipe_all: bool) {
