@@ -177,6 +177,7 @@ pub struct SleepEngine {
     sqi_count: usize,
 
     suppress_candidate_until_ms: Option<i64>,
+    settling_until_ms: Option<i64>,
     active_gap: Option<ActiveGap>,
     last_any_packet_ts_ms: Option<i64>,
     last_valid_packet_ts_ms: Option<i64>,
@@ -238,6 +239,7 @@ impl SleepEngine {
             sqi_sum: 0.0,
             sqi_count: 0,
             suppress_candidate_until_ms: None,
+            settling_until_ms: None,
             active_gap: None,
             last_any_packet_ts_ms: None,
             last_valid_packet_ts_ms: None,
@@ -305,6 +307,7 @@ impl SleepEngine {
         if prev != DetectorState::Standby {
             self.state = DetectorState::Standby;
             self.active_gap = None;
+            self.settling_until_ms = None;
             outputs.push(EngineOutput::StateChanged {
                 session_index: self.session_index.unwrap_or(0),
                 ts_ms,
@@ -512,6 +515,16 @@ impl SleepEngine {
         let mu_hr = self.baseline.mu_hr_or(features.hr_bpm_60s);
         let sigma_hr = self.baseline.sigma_hr();
 
+        if matches!(
+            self.state,
+            DetectorState::Warmup | DetectorState::Monitoring
+        ) && let Some(until_ms) = self.settling_until_ms
+            && ts_ms >= until_ms
+        {
+            self.settling_until_ms = None;
+            self.hmm.reset();
+        }
+
         let probs = if accumulators_frozen
             || self.state == DetectorState::Warmup
             || self.state == DetectorState::Standby
@@ -585,16 +598,25 @@ impl SleepEngine {
                     }
                 }
                 DetectorState::Monitoring => {
-                    let calibrated_wake_hr = self
-                        .config
-                        .priors
-                        .wake_median
-                        .or(self.config.priors.mu_wake);
-                    self.baseline
-                        .update_post_warmup(raw_ref, p_sleep, false, calibrated_wake_hr);
+                    let settling_active = self.settling_until_ms.is_some_and(|until| ts_ms < until);
+                    if settling_active {
+                        self.baseline.update_settling(raw_ref);
+                    } else {
+                        let calibrated_wake_hr = self
+                            .config
+                            .priors
+                            .wake_median
+                            .or(self.config.priors.mu_wake);
+                        self.baseline.update_post_warmup(
+                            raw_ref,
+                            p_sleep,
+                            false,
+                            calibrated_wake_hr,
+                        );
+                    }
                     if self.stabilization_remaining_epochs > 0 {
                         self.stabilization_remaining_epochs -= 1;
-                    } else {
+                    } else if !settling_active {
                         let cooldown_clear = self
                             .suppress_candidate_until_ms
                             .is_none_or(|until| ts_ms >= until);

@@ -325,6 +325,7 @@ fn run_engine(events: &[EngineEvent], priors: CalibrationPriors) -> EngineTrace 
         detection: DetectionConfig {
             sensitivity: Sensitivity::Balanced,
             advanced: None,
+            ..DetectionConfig::default()
         },
         priors,
         wearable_floor: WearableFloor::default(),

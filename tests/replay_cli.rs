@@ -174,6 +174,7 @@ async fn replay_csv_and_jsonl_matches_direct_engine_parity_and_stays_read_only()
         detection: DetectionConfig {
             sensitivity: Sensitivity::Balanced,
             advanced: None,
+            ..DetectionConfig::default()
         },
         priors: CalibrationPriors::cold_start(),
         wearable_floor: WearableFloor::default(),

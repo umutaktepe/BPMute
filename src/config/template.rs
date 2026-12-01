@@ -12,6 +12,8 @@ schema_version = 1
 [detection]
 # Sensitivity preset: "conservative", "balanced", or "responsive".
 sensitivity = "balanced"
+# Optional session-start Settling Window in minutes (0..=60; 0 disables).
+settling_window_min = 0
 
 # Optional advanced HMM overrides:
 # [detection.advanced]

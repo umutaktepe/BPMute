@@ -16,6 +16,7 @@ use crate::ipc::{DaemonStatus, IpcClient, IpcClientError, OfflineStatus, Snapsho
 use crate::logging::init_logging;
 use crate::paths::{EnvSource, ResolvedPaths, resolve_config_file, split_shell_words};
 use crate::storage::{LedgerStore, StorageError, db_exists, db_path_in_data_dir};
+use crate::tui::app::remaining_countdown_sec;
 use crate::tui::format_close_countdown;
 
 pub mod completions;
@@ -269,12 +270,22 @@ async fn run_status<WOut: Write, WErr: Write>(
                 if let Some(until) = status.paused_until {
                     let _ = writeln!(stdout, "paused_until: {until}");
                 }
-                if let Some(deadline_ms) = status.session_close_deadline_ms {
-                    let now_ms = fetch_daemon_now_ms(&mut client).await;
-                    let remaining_ms = deadline_ms.saturating_sub(now_ms).max(0) as u64;
-                    let rem_sec = remaining_ms.saturating_sub(1).div_ceil(1000);
-                    let formatted = format_close_countdown(rem_sec);
+                let now_ms = if status.session_close_deadline_ms.is_some()
+                    || status.settling_until_ms.is_some()
+                {
+                    Some(fetch_daemon_now_ms(&mut client).await)
+                } else {
+                    None
+                };
+                if let (Some(deadline_ms), Some(now_ms)) =
+                    (status.session_close_deadline_ms, now_ms)
+                {
+                    let formatted = format_remaining_countdown(deadline_ms, now_ms);
                     let _ = writeln!(stdout, "session_closing_in: {formatted}");
+                }
+                if let (Some(until_ms), Some(now_ms)) = (status.settling_until_ms, now_ms) {
+                    let formatted = format_remaining_countdown(until_ms, now_ms);
+                    let _ = writeln!(stdout, "settling_remaining: {formatted}");
                 }
             } else {
                 let _ = serde_json::to_writer(&mut *stdout, &data);
@@ -284,6 +295,10 @@ async fn run_status<WOut: Write, WErr: Write>(
         }
         Err(err) => report_ipc_error(err, stderr),
     }
+}
+
+fn format_remaining_countdown(deadline_ms: i64, now_ms: i64) -> String {
+    format_close_countdown(remaining_countdown_sec(deadline_ms, now_ms))
 }
 
 async fn fetch_daemon_now_ms(client: &mut IpcClient) -> i64 {

@@ -544,6 +544,7 @@ fn slice4_presets_dwell_grace_outcomes_cooldown_and_anomalous_detection() {
             detection: DetectionConfig {
                 sensitivity,
                 advanced,
+                ..DetectionConfig::default()
             },
             priors: CalibrationPriors::cold_start(),
             wearable_floor: WearableFloor::default(),
@@ -3802,4 +3803,226 @@ fn sleeping_snooze_and_rapid_wake_recover_to_monitoring_and_allow_later_genuine_
             assert_eq!(summary.rapid_wake_fp_count, 1);
         }
     }
+}
+
+#[test]
+fn settling_window_config_baseline_adaptation_hmm_reset_and_live_reload() {
+    // 0) Default settling_window_min = 0 -> settling_until_ms is None.
+    let mut eng_default = default_engine();
+    eng_default.handle_event(EngineEvent::StreamState(StreamState {
+        ts_ms: 0,
+        status: StreamStatus::Streaming,
+    }));
+    assert_eq!(eng_default.settling_until_ms(), None);
+
+    // 1) settling_window_min = 20 -> sets settling_until_ms from session start overlapping Warmup,
+    //    and incomplete-Warmup discard semantics remain unchanged.
+    let mut eng_discard = SleepEngine::new(EngineConfig {
+        detection: DetectionConfig {
+            settling_window_min: 20,
+            ..DetectionConfig::default()
+        },
+        priors: CalibrationPriors::cold_start(),
+        wearable_floor: WearableFloor::default(),
+    });
+    let t0 = 1_000_000_i64;
+    eng_discard.handle_event(EngineEvent::StreamState(StreamState {
+        ts_ms: t0,
+        status: StreamStatus::Streaming,
+    }));
+    assert_eq!(eng_discard.state(), DetectorState::Warmup);
+    assert_eq!(eng_discard.settling_until_ms(), Some(t0 + 20 * 60_000));
+    // Feed only 4 minutes (< 8 min Warmup), then close -> incomplete Warmup discarded cleanly.
+    let _ = push_calm_wake(
+        &mut eng_discard,
+        (t0 / 1000) + 1,
+        (t0 / 1000) + 240,
+        70.0,
+        true,
+    );
+    let end_warmup = eng_discard.force_close_session(t0 + 241_000, SessionEndReason::StreamEnded);
+    let warmup_summary = extract_session_ended(&end_warmup);
+    assert!(!warmup_summary.warmup_completed);
+    assert!(warmup_summary.is_incomplete_warmup_without_onset());
+    assert_eq!(eng_discard.settling_until_ms(), None);
+
+    // 2) Full 20-min Settling Window:
+    //    - Warmup (0..8 min) completes at ~8 min while settling_until_ms remains Some(t0 + 20m).
+    //    - During 8..20 min (ts_ms < settling_until_ms), gentle reclining descent (72 -> 61 bpm)
+    //      raises P(SleepNREM) >= 0.30 (and even >= 0.85), YET Candidate is suppressed and
+    //      Quiet-Wake Baseline stays unfrozen and adapts down toward ~61 bpm.
+    //    - A > +15% ActiveWake spike (88 bpm) + MAD burst during settling is still rejected.
+    //    - At t = 20 min (ts_ms >= settling_until_ms), settling_until_ms clears to None and
+    //      HmmFilter resets to waking prior [0.15, 0.84, 0.01] so accumulated posterior
+    //      does not immediately trigger Candidate.
+    //    - Live config update mid-session does NOT alter current settling_until_ms, and applies
+    //      to the next session.
+    let mut eng = SleepEngine::new(EngineConfig {
+        detection: DetectionConfig {
+            settling_window_min: 20,
+            ..DetectionConfig::default()
+        },
+        priors: CalibrationPriors::cold_start(),
+        wearable_floor: WearableFloor::default(),
+    });
+    eng.handle_event(EngineEvent::StreamState(StreamState {
+        ts_ms: 0,
+        status: StreamStatus::Streaming,
+    }));
+    let expected_until = 20 * 60_000_i64;
+    assert_eq!(eng.settling_until_ms(), Some(expected_until));
+
+    let mut epochs: Vec<Epoch> = Vec::new();
+    let mut transitions = Vec::new();
+
+    // Feed 0..=1500s (25 min):
+    // - 1..=480s (0..8m): Warmup at 72 bpm
+    // - 481..=780s (8..13m): Gentle reclining drop 72 -> 61 bpm (low variance, P(SleepNREM) >= 0.30)
+    // - 781..=870s (13..14.5m): Transient ActiveWake spike > +15% (88 bpm)
+    // - 871..=1199s (14.5..20m): Calm settled reclining at 61 bpm (P(SleepNREM) climbs high!)
+    // - 1200..=1500s (20..25m): Settling expired; calm wake at 61 bpm -> must NOT enter Candidate
+    for sec in 1..=1500_i64 {
+        let (bpm, rr) = if sec <= 480 {
+            let base = 72.0 + 1.8 * (sec as f64 * 0.17).sin();
+            (
+                base,
+                vec![60_000.0 / base + 12.0 * (sec as f64 * 1.5).sin()],
+            )
+        } else if sec <= 780 {
+            let frac = (sec - 480) as f64 / 300.0;
+            let base = 72.0 - 11.0 * frac + 0.3 * (sec as f64 * 0.4).sin();
+            (
+                base,
+                vec![60_000.0 / base + 22.0 * (sec as f64 * 1.5).sin()],
+            )
+        } else if sec <= 870 {
+            // > +15% spike (61 * 1.15 = 70.15; 88 bpm is well above)
+            let base = 88.0 + 3.0 * (sec as f64 * 0.3).sin();
+            (base, vec![60_000.0 / base])
+        } else if sec <= 1199 {
+            let base = 61.0 + 0.3 * (sec as f64 * 0.4).sin();
+            (
+                base,
+                vec![60_000.0 / base + 22.0 * (sec as f64 * 1.5).sin()],
+            )
+        } else {
+            let wave = 2.6 * (sec as f64 * 0.11).sin() + 1.1 * (sec as f64 * 0.31).cos();
+            let base = 61.0 + wave;
+            (
+                base,
+                vec![60_000.0 / base + 14.0 * (sec as f64 * 1.5).sin()],
+            )
+        };
+
+        for o in eng.handle_event(EngineEvent::HrPacket(HrPacket {
+            ts_ms: sec * 1000,
+            bpm,
+            rr_ms: rr,
+            contact_status: ContactStatus::Contact,
+        })) {
+            match o {
+                EngineOutput::EpochEmitted(ep) => epochs.push(ep),
+                EngineOutput::StateChanged { to, ts_ms, .. } => transitions.push((to, ts_ms)),
+                _ => {}
+            }
+        }
+
+        // At 10 min (600s), update config live to settling_window_min = 5 -> must NOT change current session!
+        if sec == 600 {
+            eng.update_detection_config(DetectionConfig {
+                settling_window_min: 5,
+                ..DetectionConfig::default()
+            });
+            assert_eq!(
+                eng.settling_until_ms(),
+                Some(expected_until),
+                "live config update must not alter currently running session settling_until_ms"
+            );
+        }
+    }
+
+    assert!(
+        !transitions
+            .iter()
+            .any(|(to, _)| *to == DetectorState::Candidate),
+        "Candidate must be suppressed during Settling Window and must not fire immediately upon expiration; transitions: {transitions:?}"
+    );
+    assert_eq!(eng.state(), DetectorState::Monitoring);
+    assert_eq!(eng.settling_until_ms(), None);
+
+    // Check epochs during 8..20 min (480_000..1_200_000):
+    // - At least some epochs reached P(SleepNREM) >= 0.30 yet baseline remained unfrozen!
+    let high_p_during_settling: Vec<&Epoch> = epochs
+        .iter()
+        .filter(|e| {
+            e.state == DetectorState::Monitoring && e.ts_ms < expected_until && e.p_sleep >= 0.30
+        })
+        .collect();
+    assert!(
+        !high_p_during_settling.is_empty(),
+        "reclining drop during settling should reach P(SleepNREM) >= 0.30"
+    );
+    assert!(
+        high_p_during_settling.iter().all(|e| !e.baseline_frozen),
+        "Quiet-Wake Baseline must remain unfrozen during Settling Window even when P(SleepNREM) >= 0.30"
+    );
+
+    // Baseline adapted from ~72 bpm down to ~61 bpm despite spike at 961..1050s.
+    let pre_expire_ep = epochs.iter().rfind(|e| e.ts_ms < expected_until).unwrap();
+    assert!(
+        (pre_expire_ep.baseline_mu_hr - 61.0).abs() < 2.0,
+        "Quiet-Wake Baseline should adapt to calm 61 bpm reclining wakefulness while rejecting 88 bpm spike, got {}",
+        pre_expire_ep.baseline_mu_hr
+    );
+
+    // At expiry (ts_ms == expected_until = 1_200_000), HmmFilter reset to waking prior before stepping,
+    // so p_sleep dropped sharply back into waking range (< 0.50).
+    let expire_ep = epochs
+        .iter()
+        .find(|e| e.ts_ms >= expected_until)
+        .expect("expiry epoch emitted");
+    assert!(
+        expire_ep.p_sleep < 0.50,
+        "HmmFilter must reset to waking prior upon Settling Window expiration, got p_sleep={}",
+        expire_ep.p_sleep
+    );
+
+    // Genuine sleep descent after settling (61 -> 52 bpm) confirms sleep normally.
+    let (_, conf_sec) = push_sleep_until_state(
+        &mut eng,
+        1501,
+        2400,
+        61.0,
+        52.0,
+        true,
+        DetectorState::Confirmed,
+    );
+    assert!(conf_sec > 1501);
+    let _ = eng.force_close_session((conf_sec + 10) * 1000, SessionEndReason::StreamEnded);
+
+    // 3) Next session picks up the updated settling_window_min = 5 (expires during 8-min Warmup).
+    let next_start_ms = (conf_sec + 100) * 1000;
+    eng.handle_event(EngineEvent::StreamState(StreamState {
+        ts_ms: next_start_ms,
+        status: StreamStatus::Streaming,
+    }));
+    assert_eq!(
+        eng.settling_until_ms(),
+        Some(next_start_ms + 5 * 60_000),
+        "subsequent session must use updated settling_window_min = 5"
+    );
+    // Advance 6 min (past 5-min settling, still inside 8-min Warmup) -> settling_until_ms clears.
+    let _ = push_calm_wake(
+        &mut eng,
+        (next_start_ms / 1000) + 1,
+        (next_start_ms / 1000) + 360,
+        62.0,
+        true,
+    );
+    assert_eq!(eng.state(), DetectorState::Warmup);
+    assert_eq!(
+        eng.settling_until_ms(),
+        None,
+        "settling_until_ms must clear once ts_ms >= settling_until_ms even during Warmup"
+    );
 }

@@ -34,7 +34,7 @@ pub(crate) fn render_settings(app: &TuiApp, area: Rect, buf: &mut Buffer, hit_ma
 
     let left_chunks = Layout::default()
         .direction(Direction::Vertical)
-        .constraints([Constraint::Length(13), Constraint::Min(5)])
+        .constraints([Constraint::Length(14), Constraint::Min(2)])
         .split(col_chunks[0]);
 
     render_core_preferences(app, left_chunks[0], buf, hit_map);
@@ -191,6 +191,10 @@ fn core_preference_value(cfg: &Config, pref: CorePreference) -> String {
             "OFF"
         }
         .to_string(),
+        CorePreference::SettlingWindow => match cfg.detection.settling_window_min {
+            0 => "Off".to_string(),
+            m => format!("{m}m"),
+        },
     }
 }
 

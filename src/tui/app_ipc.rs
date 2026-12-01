@@ -24,6 +24,7 @@ impl TuiApp {
             cfg.schedule = status.schedule.clone();
         }
         self.session_close_deadline_ms = status.session_close_deadline_ms;
+        self.settling_until_ms = status.settling_until_ms;
         self.daemon_status = Some(status);
     }
 
@@ -31,6 +32,7 @@ impl TuiApp {
         self.daemon_connected = false;
         self.daemon_status = None;
         self.session_close_deadline_ms = None;
+        self.settling_until_ms = None;
         self.daemon_clock_offset_ms = None;
         self.daemon_now_ms = None;
         self.monitoring_state = MonitoringState::Idle;
@@ -249,6 +251,7 @@ impl TuiApp {
                     }
                 }
                 self.session_close_deadline_ms = None;
+                self.settling_until_ms = None;
                 if self.daemon_connected {
                     return Some(TuiCommand::RefreshSessions);
                 }
@@ -268,6 +271,7 @@ impl TuiApp {
                     .selected_session_idx
                     .min(self.history_sessions.len().saturating_sub(1));
                 self.session_close_deadline_ms = None;
+                self.settling_until_ms = None;
                 if self.daemon_connected {
                     return Some(TuiCommand::RefreshSessions);
                 }

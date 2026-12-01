@@ -125,10 +125,11 @@ pub enum CorePreference {
     ActiveHours,
     GraceUrgency,
     GraceAudioFade,
+    SettlingWindow,
 }
 
 impl CorePreference {
-    pub const ALL: [Self; 9] = [
+    pub const ALL: [Self; 10] = [
         Self::Sensitivity,
         Self::PauseMedia,
         Self::LockScreen,
@@ -138,6 +139,7 @@ impl CorePreference {
         Self::ActiveHours,
         Self::GraceUrgency,
         Self::GraceAudioFade,
+        Self::SettlingWindow,
     ];
 
     pub const COUNT: usize = Self::ALL.len();
@@ -153,6 +155,7 @@ impl CorePreference {
             Self::ActiveHours => "Active Hours",
             Self::GraceUrgency => "Grace Urgency",
             Self::GraceAudioFade => "Grace Fade",
+            Self::SettlingWindow => "Settling",
         }
     }
 
@@ -328,6 +331,7 @@ pub struct TuiApp {
     pub idle_backend: Option<String>,
     pub playing_players_count: Option<usize>,
     pub session_close_deadline_ms: Option<i64>,
+    pub settling_until_ms: Option<i64>,
     pub daemon_clock_offset_ms: Option<i64>,
     pub daemon_now_ms: Option<i64>,
 
@@ -404,6 +408,7 @@ impl TuiApp {
             idle_backend: None,
             playing_players_count: None,
             session_close_deadline_ms: None,
+            settling_until_ms: None,
             daemon_clock_offset_ms: None,
             daemon_now_ms: None,
             sparkline_data: HrSparklineData::new(),
@@ -677,12 +682,20 @@ impl TuiApp {
         }
     }
 
+    fn remaining_sec_until(&self, deadline_ms: Option<i64>) -> Option<u64> {
+        let deadline_ms = deadline_ms?;
+        let now_ms = self.current_daemon_now_ms();
+        Some(remaining_countdown_sec(deadline_ms, now_ms))
+    }
+
     /// Returns remaining close countdown seconds while `session_close_deadline_ms` is active.
     pub fn session_close_remaining_sec(&self) -> Option<u64> {
-        let deadline_ms = self.session_close_deadline_ms?;
-        let now_ms = self.current_daemon_now_ms();
-        let remaining_ms = deadline_ms.saturating_sub(now_ms).max(0) as u64;
-        Some(remaining_ms.saturating_sub(1).div_ceil(1000))
+        self.remaining_sec_until(self.session_close_deadline_ms)
+    }
+
+    /// Returns remaining `Settling Window` countdown seconds while `settling_until_ms` is active.
+    pub fn settling_remaining_sec(&self) -> Option<u64> {
+        self.remaining_sec_until(self.settling_until_ms)
     }
 
     /// Invokes immediate manual closure of an active session during a gap/Signal Lost window.
@@ -808,6 +821,12 @@ fn render_resize_notice(area: Rect, buf: &mut Buffer, theme: Theme) {
     ];
 
     Paragraph::new(lines).render(inner, buf);
+}
+
+/// Computes remaining whole seconds (ceiling-rounded, 0 at or past deadline) between `now_ms` and `deadline_ms`.
+pub(crate) fn remaining_countdown_sec(deadline_ms: i64, now_ms: i64) -> u64 {
+    let remaining_ms = deadline_ms.saturating_sub(now_ms).max(0) as u64;
+    remaining_ms.saturating_sub(1).div_ceil(1000)
 }
 
 /// Formats remaining seconds as compact countdown string in `Xm Ys` format (e.g. `2m 0s`, `1m 59s`, `0m 29s`).

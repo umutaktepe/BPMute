@@ -53,6 +53,7 @@ impl DaemonCore {
             idle_backend: Some(self.idle_probe.backend_kind().display_name().to_string()),
             playing_players_count: guard.playing_players_count,
             session_close_deadline_ms: guard.session_close_deadline_ms,
+            settling_until_ms: guard.settling_until_ms,
         }
     }
 

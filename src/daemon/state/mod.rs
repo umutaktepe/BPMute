@@ -99,6 +99,7 @@ pub(super) struct InnerState {
     pub(super) pause_generation: u64,
     pub(super) detector_state: DetectorState,
     pub(super) session_close_deadline_ms: Option<i64>,
+    pub(super) settling_until_ms: Option<i64>,
     pub(super) active_session_id: Option<String>,
     pub(super) active_wearable_id: Option<String>,
     pub(super) calibration_state: CalibrationState,
@@ -231,6 +232,7 @@ impl DaemonCore {
                 pause_generation: 0,
                 detector_state: DetectorState::Idle,
                 session_close_deadline_ms: None,
+                settling_until_ms: None,
                 active_session_id: None,
                 active_wearable_id: None,
                 calibration_state: initial_calibration,
@@ -441,30 +443,39 @@ impl DaemonCore {
         });
     }
 
-    /// Atomically updates detector state, active session/wearable IDs, and close deadline, publishing `StateChanged` if state or deadline changed.
+    /// Atomically updates detector state, active session/wearable IDs, close deadline, and settling deadline, publishing `StateChanged` if state or deadlines changed.
     pub fn sync_detector_and_deadline(
         &self,
         detector_state: DetectorState,
         active_session_id: Option<String>,
         active_wearable_id: Option<String>,
         session_close_deadline_ms: Option<i64>,
+        settling_until_ms: Option<i64>,
     ) {
         self.apply_detector_and_deadline(|guard| {
             let changed = guard.detector_state != detector_state
-                || guard.session_close_deadline_ms != session_close_deadline_ms;
+                || guard.session_close_deadline_ms != session_close_deadline_ms
+                || guard.settling_until_ms != settling_until_ms;
             guard.detector_state = detector_state;
             guard.active_session_id = active_session_id;
             guard.active_wearable_id = active_wearable_id;
             guard.session_close_deadline_ms = session_close_deadline_ms;
+            guard.settling_until_ms = settling_until_ms;
             changed
         });
     }
 
-    /// Updates the active session close deadline, publishing `StateChanged` if changed.
-    pub fn set_session_close_deadline(&self, session_close_deadline_ms: Option<i64>) {
+    /// Updates active session close and settling deadlines, publishing `StateChanged` if either changed.
+    pub fn set_session_deadlines(
+        &self,
+        session_close_deadline_ms: Option<i64>,
+        settling_until_ms: Option<i64>,
+    ) {
         self.apply_detector_and_deadline(|guard| {
-            let changed = guard.session_close_deadline_ms != session_close_deadline_ms;
+            let changed = guard.session_close_deadline_ms != session_close_deadline_ms
+                || guard.settling_until_ms != settling_until_ms;
             guard.session_close_deadline_ms = session_close_deadline_ms;
+            guard.settling_until_ms = settling_until_ms;
             changed
         });
     }

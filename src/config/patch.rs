@@ -76,6 +76,7 @@ pub struct BluetoothPatch {
 #[serde(default, deny_unknown_fields)]
 pub struct DetectionPatch {
     pub sensitivity: Option<Sensitivity>,
+    pub settling_window_min: Option<u32>,
     #[serde(skip_serializing_if = "PatchField::is_unchanged")]
     pub advanced: PatchField<DetectionAdvancedPatch>,
 }
@@ -226,6 +227,14 @@ fn apply_detection_patch(root: &mut Table, det: &DetectionPatch) -> Result<(), C
     if let Some(sensitivity) = det.sensitivity {
         let table = ensure_table_mut(root, &["detection"])?;
         set_table_value(table, "sensitivity", Value::from(sensitivity.as_str()));
+    }
+    if let Some(settling_min) = det.settling_window_min {
+        let table = ensure_table_mut(root, &["detection"])?;
+        set_table_value(
+            table,
+            "settling_window_min",
+            Value::from(i64::from(settling_min)),
+        );
     }
 
     match &det.advanced {

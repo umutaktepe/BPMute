@@ -5040,3 +5040,94 @@ async fn test_real_socket_sleeping_recovery_im_awake_and_snooze_tui_e2e() {
     let _ = bridge_task.await;
     daemon.shutdown().await;
 }
+
+#[test]
+fn test_tui_dashboard_renders_settling_countdown_across_viewports_and_ascii() {
+    let server_now = 1_700_000_000_000i64;
+    let settling_until_ms = server_now + 1_200_001i64; // 20m 0s remaining
+
+    let mut status = make_daemon_status(ScheduleConfig::default());
+    status.monitoring_state = MonitoringState::Monitoring;
+    status.settling_until_ms = Some(settling_until_ms);
+
+    for (ascii, no_color) in [(false, false), (true, true)] {
+        let mut app = TuiApp::new(false, ascii, no_color);
+        assert_eq!(app.settling_until_ms, None);
+        assert_eq!(app.settling_remaining_sec(), None);
+
+        app.handle_ipc(IpcEvent::Snapshot(Box::new(bpmute::ipc::SnapshotEvent {
+            status: status.clone(),
+            hr_ring_buffer: vec![],
+            alerts: vec![],
+            server_now_ms: Some(server_now),
+        })));
+        assert_eq!(app.settling_until_ms, Some(settling_until_ms));
+        assert_eq!(app.settling_remaining_sec(), Some(1200));
+
+        for (w, h) in [(80, 24), (60, 18)] {
+            let mut terminal = Terminal::new(TestBackend::new(w, h)).unwrap();
+            terminal
+                .draw(|f| app.render(f.area(), f.buffer_mut()))
+                .unwrap();
+            let out = buffer_to_string(terminal.backend().buffer());
+            assert!(
+                out.contains("State: Monitoring") && out.contains("Settling: 20m 0s"),
+                "Dashboard must render Settling countdown at {w}x{h} (ascii={ascii}):\n{out}"
+            );
+            if ascii {
+                assert!(
+                    out.is_ascii(),
+                    "ASCII Dashboard output must stay ASCII:\n{out}"
+                );
+            }
+        }
+
+        // Advance 4 UI ticks (1s) -> 19m 59s
+        for _ in 0..4 {
+            app.handle_event(TuiEvent::Tick);
+        }
+        assert_eq!(app.settling_remaining_sec(), Some(1199));
+        let mut terminal = Terminal::new(TestBackend::new(80, 24)).unwrap();
+        terminal
+            .draw(|f| app.render(f.area(), f.buffer_mut()))
+            .unwrap();
+        let out_tick = buffer_to_string(terminal.backend().buffer());
+        assert!(
+            out_tick.contains("Settling: 19m 59s"),
+            "Tick must advance Settling countdown:\n{out_tick}"
+        );
+
+        // StateChanged clearing settling_until_ms restores P(SleepNREM) display
+        let mut cleared_status = status.clone();
+        cleared_status.settling_until_ms = None;
+        app.handle_ipc(IpcEvent::StateChanged(cleared_status));
+        assert_eq!(app.settling_until_ms, None);
+        assert_eq!(app.settling_remaining_sec(), None);
+        terminal
+            .draw(|f| app.render(f.area(), f.buffer_mut()))
+            .unwrap();
+        let out_cleared = buffer_to_string(terminal.backend().buffer());
+        assert!(
+            !out_cleared.contains("Settling:") && out_cleared.contains("P(SleepNREM):"),
+            "Cleared settling_until_ms must revert to P(SleepNREM):\n{out_cleared}"
+        );
+
+        // Disconnect clears settling_until_ms
+        app.handle_ipc(IpcEvent::StateChanged(status.clone()));
+        assert_eq!(app.settling_until_ms, Some(settling_until_ms));
+        app.handle_ipc(IpcEvent::Disconnected);
+        assert_eq!(app.settling_until_ms, None);
+
+        // SessionDiscarded clears settling_until_ms even if StateChanged arrives separately
+        app.handle_ipc(IpcEvent::StateChanged(status.clone()));
+        assert_eq!(app.settling_until_ms, Some(settling_until_ms));
+        app.handle_ipc(IpcEvent::SessionDiscarded(
+            bpmute::ipc::SessionDiscardedEvent {
+                session_id: "sess-discard".to_string(),
+                wearable_id: "w-1".to_string(),
+                end_reason: bpmute::sleep_engine::SessionEndReason::StreamEnded,
+            },
+        ));
+        assert_eq!(app.settling_until_ms, None);
+    }
+}

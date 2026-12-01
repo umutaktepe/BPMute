@@ -2272,3 +2272,176 @@ async fn session_set_feedback_field_level_clear_preserves_other_fields_and_recom
     drop(client);
     daemon.shutdown().await;
 }
+
+#[tokio::test(start_paused = true)]
+async fn test_settling_window_status_snapshot_and_live_config_reload() {
+    use bpmute::daemon::WearableEvent;
+    use bpmute::ipc::protocol::{DaemonStatus, SnapshotEvent};
+    use bpmute::sleep_engine::{StreamState, StreamStatus};
+
+    let temp = TempDir::new().unwrap();
+    let paths = test_paths(&temp);
+    let env = MapEnv::new();
+    let t0_utc = Utc.with_ymd_and_hms(2026, 11, 19, 23, 0, 0).unwrap();
+    let t0 = t0_utc.timestamp_millis();
+
+    let (source, wearable_tx) = common::daemon::TestWearableSource::new();
+    let mut loaded =
+        LoadedConfig::load(&paths.config_file, &env, &CliOverrides::default()).unwrap();
+    loaded.config.detection.settling_window_min = 12;
+
+    let clock = std::sync::Arc::new(VirtualClock::starting_at(t0_utc));
+    let daemon = DaemonHandle::spawn(
+        DaemonOptions::for_testing(paths.clone(), loaded, std::sync::Arc::new(env), clock)
+            .with_wearable_source(std::sync::Arc::new(source)),
+    )
+    .await
+    .unwrap();
+
+    // Backward-compatible deserialization when settling_until_ms is omitted.
+    let legacy_status: DaemonStatus = serde_json::from_value(json!({
+        "v": 1,
+        "daemon_running": true,
+        "version": "0.1.0",
+        "pid": 1,
+        "uptime_sec": 0,
+        "monitoring_state": "Idle",
+        "armed": true,
+        "paused": false,
+        "paused_until": null,
+        "pause_mode": null,
+        "dry_run": false,
+        "schedule": { "active_hours_enabled": false, "start": "22:00", "end": "08:00" },
+        "config_path": "/tmp/config.toml",
+        "config_loaded_from_file": false,
+        "socket_path": "/tmp/daemon.sock",
+        "log_biometrics": false,
+        "alerts": []
+    }))
+    .unwrap();
+    assert_eq!(legacy_status.settling_until_ms, None);
+
+    let mut sub = IpcClient::connect(&paths.socket_path).await.unwrap();
+    sub.request("daemon.subscribe", json!({})).await.unwrap();
+    let idle_snap = sub.next_event().await.unwrap();
+    assert_eq!(idle_snap.event, "Snapshot");
+    assert!(idle_snap.data["status"].get("settling_until_ms").is_none());
+
+    let wearable = WearableDescriptor {
+        mac: "AA:BB:CC:DD:EE:42".to_string(),
+        address_type: "public".to_string(),
+        alias: Some("Bed Band".to_string()),
+        advertised_name: Some("Polar".to_string()),
+        supports_rr: true,
+        supports_contact: true,
+    };
+
+    // Start streaming at t0 -> settling_until_ms = t0 + 12 min
+    let expected_until = t0 + 12 * 60_000;
+    wearable_tx
+        .send(WearableEvent::StreamState {
+            wearable: wearable.clone(),
+            state: StreamState {
+                ts_ms: t0,
+                status: StreamStatus::Streaming,
+            },
+        })
+        .await
+        .unwrap();
+
+    loop {
+        let ev = sub.next_event().await.unwrap();
+        if ev.event == "StateChanged" && ev.data["monitoring_state"] == "Warmup" {
+            assert_eq!(ev.data["settling_until_ms"].as_i64(), Some(expected_until));
+            break;
+        }
+    }
+
+    // Fresh subscriber receives Snapshot with status.settling_until_ms populated.
+    let mut late_sub = IpcClient::connect(&paths.socket_path).await.unwrap();
+    late_sub
+        .request("daemon.subscribe", json!({}))
+        .await
+        .unwrap();
+    let late_snap_ev = late_sub.next_event().await.unwrap();
+    let late_snap: SnapshotEvent = serde_json::from_value(late_snap_ev.data).unwrap();
+    assert_eq!(late_snap.status.settling_until_ms, Some(expected_until));
+    drop(late_sub);
+
+    // Complete Warmup (~500s) -> Monitoring still retains settling_until_ms.
+    let next_ts =
+        common::daemon::complete_warmup_and_wait(&wearable_tx, &wearable, &mut sub, t0).await;
+    let status_mid: DaemonStatus =
+        serde_json::from_value(sub.request("daemon.status", json!({})).await.unwrap()).unwrap();
+    assert_eq!(
+        status_mid.monitoring_state,
+        bpmute::ipc::protocol::MonitoringState::Monitoring
+    );
+    assert_eq!(status_mid.settling_until_ms, Some(expected_until));
+
+    // Live config.update changes settling_window_min to 2 (applies to next session only).
+    let cfg_resp = sub
+        .request(
+            "config.update",
+            json!({ "detection": { "settling_window_min": 2 } }),
+        )
+        .await
+        .unwrap();
+    assert_eq!(cfg_resp["config"]["detection"]["settling_window_min"], 2);
+    let status_after_cfg: DaemonStatus =
+        serde_json::from_value(sub.request("daemon.status", json!({})).await.unwrap()).unwrap();
+    assert_eq!(status_after_cfg.settling_until_ms, Some(expected_until));
+
+    // Stream past t0 + 12 min (next_ts = t0 + 500s; stream 240s to t0 + 740s > 720s).
+    common::daemon::send_synthetic_wave_stream(
+        &wearable_tx,
+        &wearable,
+        common::daemon::SyntheticStreamParams {
+            start_ts_ms: next_ts,
+            count_sec: 240,
+            base_bpm: 64.0,
+            bpm_amplitude: 2.0,
+            contact: bpmute::sleep_engine::ContactStatus::Contact,
+        },
+    )
+    .await;
+
+    loop {
+        let ev = sub.next_event().await.unwrap();
+        if ev.event == "StateChanged" && ev.data.get("settling_until_ms").is_none() {
+            break;
+        }
+    }
+    let status_expired: DaemonStatus =
+        serde_json::from_value(sub.request("daemon.status", json!({})).await.unwrap()).unwrap();
+    assert_eq!(status_expired.settling_until_ms, None);
+
+    // Hard wipe resets and next session picks up updated settling_window_min = 2.
+    sub.request("data.hard_wipe", json!({ "all": false }))
+        .await
+        .unwrap();
+    let t_next = t0 + 1_000_000;
+    wearable_tx
+        .send(WearableEvent::StreamState {
+            wearable: wearable.clone(),
+            state: StreamState {
+                ts_ms: t_next,
+                status: StreamStatus::Streaming,
+            },
+        })
+        .await
+        .unwrap();
+    loop {
+        let ev = sub.next_event().await.unwrap();
+        if ev.event == "StateChanged" && ev.data["monitoring_state"] == "Warmup" {
+            assert_eq!(
+                ev.data["settling_until_ms"].as_i64(),
+                Some(t_next + 2 * 60_000)
+            );
+            break;
+        }
+    }
+
+    drop(sub);
+    daemon.shutdown().await;
+}

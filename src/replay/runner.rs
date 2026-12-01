@@ -443,6 +443,7 @@ fn build_replay_engine(
         Some(preset) => DetectionConfig {
             sensitivity: preset,
             advanced: None,
+            ..base_detection
         },
         None => base_detection,
     };

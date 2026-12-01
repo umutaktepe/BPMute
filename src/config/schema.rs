@@ -208,16 +208,27 @@ impl DetectionAdvancedConfig {
     }
 }
 
+/// Maximum allowed `Settling Window` duration in minutes (ADR-0017).
+pub const MAX_SETTLING_WINDOW_MIN: u32 = 60;
+
 /// Sleep-onset detection preferences.
 #[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
 #[serde(default, deny_unknown_fields)]
 pub struct DetectionConfig {
     pub sensitivity: Sensitivity,
+    /// Optional session-start `Settling Window` duration in minutes (`0..=60`, default `0`).
+    pub settling_window_min: u32,
     pub advanced: Option<DetectionAdvancedConfig>,
 }
 
 impl DetectionConfig {
     fn validate(&self) -> Result<(), ConfigError> {
+        if self.settling_window_min > MAX_SETTLING_WINDOW_MIN {
+            return Err(ConfigError::Validation(format!(
+                "detection.settling_window_min ({}) must be within 0..={MAX_SETTLING_WINDOW_MIN}",
+                self.settling_window_min
+            )));
+        }
         if let Some(advanced) = &self.advanced {
             advanced.validate()?;
         }

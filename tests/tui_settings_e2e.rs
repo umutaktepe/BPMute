@@ -254,18 +254,19 @@ fn test_mouse_settings_preferences_two_click_and_wheel() {
     assert_eq!(app.handle_event(mouse_scroll_up(ls_col, ls_row)), None);
     assert_eq!(app.selected_setting_idx, 0);
 
-    for expected in 1..=8 {
+    let max_idx = bpmute::tui::app::CorePreference::COUNT - 1;
+    for expected in 1..=max_idx {
         assert_eq!(app.handle_event(mouse_scroll_down(ls_col, ls_row)), None);
         assert_eq!(app.selected_setting_idx, expected);
     }
-    // Clamps at 8
+    // Clamps at last preference
     assert_eq!(app.handle_event(mouse_scroll_down(ls_col, ls_row)), None);
-    assert_eq!(app.selected_setting_idx, 8);
+    assert_eq!(app.selected_setting_idx, max_idx);
 
     // Scrolling outside Core Preferences (e.g. over System Settings & Storage) does not move selection
     let (stor_col, stor_row) = find_text_coords(buf_off, "System Settings & Storage").unwrap();
     assert_eq!(app.handle_event(mouse_scroll_up(stor_col, stor_row)), None);
-    assert_eq!(app.selected_setting_idx, 8);
+    assert_eq!(app.selected_setting_idx, max_idx);
 }
 
 #[test]
@@ -1938,6 +1939,127 @@ async fn test_real_socket_settings_grace_fade_audio_roundtrip_e2e() {
             a.active_config
                 .as_ref()
                 .is_some_and(|c| c.actions.grace_fade_audio == expected)
+        })
+        .await;
+    }
+
+    h.shutdown().await;
+}
+
+#[test]
+fn test_settings_settling_window_rendering_cycling_and_ascii() {
+    use bpmute::config::{ConfigPatch, DetectionPatch};
+
+    let expected_cmd = |minutes| {
+        Some(TuiCommand::ConfigUpdate(ConfigPatch {
+            detection: Some(DetectionPatch {
+                settling_window_min: Some(minutes),
+                ..Default::default()
+            }),
+            ..Default::default()
+        }))
+    };
+
+    for (ascii, no_color) in [(false, false), (true, true)] {
+        let mut app = TuiApp::new(false, ascii, no_color);
+        app.daemon_connected = true;
+        app.active_tab = Tab::Settings;
+        app.active_config = Some(bpmute::config::Config::default());
+
+        let mut terminal = Terminal::new(TestBackend::new(80, 24)).unwrap();
+        terminal
+            .draw(|f| app.render(f.area(), f.buffer_mut()))
+            .unwrap();
+        let out = buffer_to_string(terminal.backend().buffer());
+        assert!(
+            out.contains("Settling") && out.contains("[ Off ]"),
+            "Settings must render Settling = Off (ascii={ascii}):\n{out}"
+        );
+        assert!(
+            out.contains("[Space/Enter] Edit/Toggle"),
+            "Core Preferences hint must remain visible below Settling at 80x24:\n{out}"
+        );
+        assert!(
+            out.contains("[E] Edit in $EDITOR"),
+            "Advanced Settings must remain visible below Core Preferences at 80x24:\n{out}"
+        );
+        if ascii {
+            assert!(
+                out.is_ascii(),
+                "ASCII Settings output must stay ASCII:\n{out}"
+            );
+        }
+
+        // Two-click HitMap selects row 9, then cycles Off -> 10m -> ... -> 60m -> Off
+        let (st_col, st_row) = find_text_coords(terminal.backend().buffer(), "Settling").unwrap();
+        assert_eq!(app.handle_event(mouse_left_click(st_col + 2, st_row)), None);
+        assert_eq!(app.selected_setting_idx, 9);
+
+        let cmd_10 = app.handle_event(mouse_left_click(st_col + 2, st_row));
+        assert_eq!(cmd_10, expected_cmd(10));
+
+        let mut cfg_10 = app.active_config.clone().unwrap();
+        cfg_10.detection.settling_window_min = 10;
+        app.handle_ipc(IpcEvent::ConfigLoaded(cfg_10));
+        terminal
+            .draw(|f| app.render(f.area(), f.buffer_mut()))
+            .unwrap();
+        assert!(buffer_to_string(terminal.backend().buffer()).contains("[ 10m ]"));
+
+        // Verify 60x18 viewport fits Settling row cleanly
+        let mut term_min = Terminal::new(TestBackend::new(60, 18)).unwrap();
+        term_min
+            .draw(|f| app.render(f.area(), f.buffer_mut()))
+            .unwrap();
+        let out_min = buffer_to_string(term_min.backend().buffer());
+        assert!(
+            out_min.contains("Settling") && out_min.contains("[ 10m ]"),
+            "Settling row must fit at 60x18:\n{out_min}"
+        );
+
+        let cmd_15 = app.handle_event(TuiEvent::Key(key(KeyCode::Char(' '))));
+        assert_eq!(cmd_15, expected_cmd(15));
+
+        let mut cfg_60 = app.active_config.clone().unwrap();
+        cfg_60.detection.settling_window_min = 60;
+        app.handle_ipc(IpcEvent::ConfigLoaded(cfg_60));
+        let cmd_off = app.handle_event(TuiEvent::Key(key(KeyCode::Enter)));
+        assert_eq!(cmd_off, expected_cmd(0));
+    }
+}
+
+#[tokio::test(start_paused = true)]
+async fn test_real_socket_settings_settling_window_roundtrip_e2e() {
+    let mut h = RealSocketTuiHarness::spawn(1, false).await;
+
+    h.app.handle_event(TuiEvent::Key(key(KeyCode::Char('4'))));
+    assert_eq!(h.app.active_tab, Tab::Settings);
+    assert_eq!(
+        h.app
+            .active_config
+            .as_ref()
+            .unwrap()
+            .detection
+            .settling_window_min,
+        0
+    );
+
+    // Navigate down 9 times to Settling (index 9)
+    for _ in 0..9 {
+        h.app.handle_event(TuiEvent::Key(key(KeyCode::Char('j'))));
+    }
+    assert_eq!(h.app.selected_setting_idx, 9);
+
+    for expected in [10, 15, 20] {
+        let cmd = h
+            .app
+            .handle_event(TuiEvent::Key(key(KeyCode::Enter)))
+            .expect("toggling Settling must emit ConfigUpdate");
+        h.cmd_tx.send(cmd).await.unwrap();
+        wait_for_app_state_with_cmds(&mut h.app, &mut h.event_rx, Some(&h.cmd_tx), |a| {
+            a.active_config
+                .as_ref()
+                .is_some_and(|c| c.detection.settling_window_min == expected)
         })
         .await;
     }

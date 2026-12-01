@@ -392,6 +392,7 @@ impl MonitoringContext {
             None,
             self.active_wearable_id.clone(),
             None,
+            None,
         );
     }
 
@@ -507,6 +508,7 @@ impl MonitoringContext {
                                 self.active_session_id.clone(),
                                 self.active_wearable_id.clone(),
                                 self.engine.gap_deadline_ms(),
+                                self.engine.settling_until_ms(),
                             );
                             self.core.publish_session_started(SessionStartedEvent {
                                 session_id: sid,
@@ -553,6 +555,7 @@ impl MonitoringContext {
                         self.active_session_id.clone(),
                         self.active_wearable_id.clone(),
                         self.engine.gap_deadline_ms(),
+                        self.engine.settling_until_ms(),
                     );
                     if to == DetectorState::Confirmed {
                         self.core.handle_confirmed_sleep_onset(ts_ms).await;
@@ -643,6 +646,7 @@ impl MonitoringContext {
                         None,
                         self.active_wearable_id.clone(),
                         self.engine.gap_deadline_ms(),
+                        self.engine.settling_until_ms(),
                     );
                 }
                 EngineOutput::GraceAbortRequested { reason, .. } => {
@@ -653,8 +657,10 @@ impl MonitoringContext {
                 EngineOutput::FalsePositiveRecorded { .. } | EngineOutput::GapResolved { .. } => {}
             }
         }
-        self.core
-            .set_session_close_deadline(self.engine.gap_deadline_ms());
+        self.core.set_session_deadlines(
+            self.engine.gap_deadline_ms(),
+            self.engine.settling_until_ms(),
+        );
         closed_result
     }
 }

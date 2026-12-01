@@ -358,6 +358,7 @@ impl SleepEngine {
         self.sqi_sum = 0.0;
         self.sqi_count = 0;
         self.suppress_candidate_until_ms = None;
+        self.settling_until_ms = None;
         self.active_gap = None;
         self.last_any_packet_ts_ms = None;
         self.last_valid_packet_ts_ms = None;
@@ -406,6 +407,11 @@ impl SleepEngine {
         let next_idx = self.session_index.unwrap_or(0) + 1;
         self.session_index = Some(next_idx);
         self.reset_session_accumulators(ts_ms);
+        if self.config.detection.settling_window_min > 0 {
+            let duration_ms =
+                i64::from(self.config.detection.settling_window_min).saturating_mul(60_000);
+            self.settling_until_ms = Some(ts_ms.saturating_add(duration_ms));
+        }
 
         let prev = self.state;
         self.state = DetectorState::Warmup;
@@ -505,6 +511,7 @@ impl SleepEngine {
             let prev = self.state;
             self.state = target_state;
             self.active_gap = None;
+            self.settling_until_ms = None;
             if prev != target_state {
                 outputs.push(EngineOutput::StateChanged {
                     session_index: 0,
@@ -525,6 +532,7 @@ impl SleepEngine {
         let prev = self.state;
         self.state = target_state;
         self.active_gap = None;
+        self.settling_until_ms = None;
         if prev != target_state {
             outputs.push(EngineOutput::StateChanged {
                 session_index,
@@ -569,6 +577,16 @@ impl SleepEngine {
     /// Returns whether the active `Monitoring Session` is flagged as an `Anomalous Session`.
     pub fn is_session_anomalous(&self) -> bool {
         self.anomalous
+    }
+
+    /// Returns the millisecond timestamp until which `Candidate` entry is suppressed
+    /// by an active `Settling Window`, if any.
+    pub fn settling_until_ms(&self) -> Option<i64> {
+        if self.state == DetectorState::Idle || self.state == DetectorState::Standby {
+            None
+        } else {
+            self.settling_until_ms
+        }
     }
 
     /// Returns the active gap start timestamp in milliseconds, if the engine is currently in a gap.

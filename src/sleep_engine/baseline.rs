@@ -172,16 +172,9 @@ impl QuietWakeBaseline {
             return;
         }
 
-        self.frozen = false;
-        if raw.accumulators_frozen {
+        let Some(local_var_ratio) = self.local_var_ratio_if_calm(raw) else {
             return;
-        }
-
-        let local_var_ratio = raw.local_mad_120s / self.sigma_hr();
-        // Exclude rising edges and step-edge MAD bursts of transient ActiveWake spikes.
-        if raw.hr_slope_4m > MAX_REANCHOR_POS_SLOPE || local_var_ratio > 1.80 {
-            return;
-        }
+        };
 
         if raw.hr_slope_4m < MAX_REANCHOR_NEG_SLOPE {
             self.calm_recovery_clear_streak = 0;
@@ -201,8 +194,7 @@ impl QuietWakeBaseline {
             if self.post_activity_recovery_active && !in_calibrated_wake_or_sleep_band {
                 // Waking post-activity recovery: purge only stale elevated epochs above current calm HR,
                 // preserving any older low-HR quiet-wake baseline history.
-                let upper_bound = raw.hr_bpm_60s + 1.5 * self.sigma_hr();
-                self.epochs.retain(|ep| ep.hr_bpm_60s <= upper_bound);
+                self.evict_elevated_above(raw.hr_bpm_60s);
             } else {
                 // Outside elevated post-activity recovery, never purge calm waking history; only
                 // allow unbiased calm-wake recording within normal waking oscillation around mu_hr.
@@ -218,6 +210,47 @@ impl QuietWakeBaseline {
         }
 
         self.try_record_epoch(raw);
+    }
+
+    /// Adapts `Quiet-Wake Baseline` to calm reclining `Epochs` during an active `Settling Window`.
+    ///
+    /// Keeps the baseline unfrozen even when `P(SleepNREM) >= 0.30` or gentle negative HR slopes
+    /// occur, while continuing to reject frozen epochs, rising-edge/MAD bursts, and `> +15%`
+    /// `ActiveWake` spikes.
+    pub fn update_settling(&mut self, raw: &RawEpochMetrics) {
+        if self.local_var_ratio_if_calm(raw).is_none() {
+            return;
+        }
+        if raw.hr_slope_4m < MAX_REANCHOR_NEG_SLOPE
+            && self.mu_hr.is_some_and(|mu| raw.hr_bpm_60s < mu)
+        {
+            self.calm_recovery_clear_streak = 0;
+            // Evict stale elevated pre-recline epochs above current calm HR while settling.
+            self.evict_elevated_above(raw.hr_bpm_60s);
+        } else if raw.hr_slope_4m >= MAX_REANCHOR_NEG_SLOPE && self.post_activity_recovery_active {
+            self.advance_calm_recovery_clear();
+        } else {
+            self.calm_recovery_clear_streak = 0;
+        }
+        self.try_record_epoch(raw);
+    }
+
+    fn local_var_ratio_if_calm(&mut self, raw: &RawEpochMetrics) -> Option<f64> {
+        self.frozen = false;
+        if raw.accumulators_frozen {
+            return None;
+        }
+        let local_var_ratio = raw.local_mad_120s / self.sigma_hr();
+        // Exclude rising edges and step-edge MAD bursts of transient ActiveWake spikes.
+        if raw.hr_slope_4m > MAX_REANCHOR_POS_SLOPE || local_var_ratio > 1.80 {
+            return None;
+        }
+        Some(local_var_ratio)
+    }
+
+    fn evict_elevated_above(&mut self, hr_bpm_60s: f64) {
+        let upper_bound = hr_bpm_60s + 1.5 * self.sigma_hr();
+        self.epochs.retain(|ep| ep.hr_bpm_60s <= upper_bound);
     }
 
     fn advance_calm_recovery_clear(&mut self) {

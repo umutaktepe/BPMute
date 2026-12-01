@@ -129,6 +129,7 @@ pub fn make_daemon_status(schedule: ScheduleConfig) -> DaemonStatus {
         idle_backend: Some("test-idle".into()),
         playing_players_count: Some(0),
         session_close_deadline_ms: None,
+        settling_until_ms: None,
     }
 }
 

@@ -579,6 +579,24 @@ impl TuiApp {
                     ..Default::default()
                 }))
             }
+            CorePreference::SettlingWindow => {
+                let next = match cfg.detection.settling_window_min {
+                    0..=9 => 10,
+                    10..=14 => 15,
+                    15..=19 => 20,
+                    20..=29 => 30,
+                    30..=44 => 45,
+                    45..=59 => 60,
+                    _ => 0,
+                };
+                Some(TuiCommand::ConfigUpdate(crate::config::ConfigPatch {
+                    detection: Some(crate::config::DetectionPatch {
+                        settling_window_min: Some(next),
+                        ..Default::default()
+                    }),
+                    ..Default::default()
+                }))
+            }
         }
     }
 

@@ -212,6 +212,12 @@ fn render_sleep_state_card(app: &TuiApp, area: Rect, buf: &mut Buffer) {
             format!(" Closing in {formatted}"),
             app.theme.warning(),
         )])
+    } else if let Some(rem_sec) = app.settling_remaining_sec() {
+        let formatted = crate::tui::format_close_countdown(rem_sec);
+        Line::from(vec![Span::styled(
+            format!(" Settling: {formatted}"),
+            app.theme.accent(),
+        )])
     } else {
         Line::from(vec![Span::styled(
             format!(" P(SleepNREM): {:>3}%", p_pct),

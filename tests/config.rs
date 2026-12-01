@@ -710,3 +710,93 @@ fn actions_grace_fade_audio_defaults_env_template_and_patch() {
     assert!(disk.contains("# inline"));
     assert!(disk.contains("grace_fade_audio = true"));
 }
+
+#[test]
+fn detection_settling_window_min_defaults_validation_env_and_patch() {
+    let temp = TempDir::new().unwrap();
+    let config_path = temp.path().join("config.toml");
+    let env = MapEnv::new();
+    let cli = CliOverrides::default();
+
+    // 1. Default is 0, and legacy TOML omitting settling_window_min loads cleanly with 0.
+    let loaded_default =
+        LoadedConfig::load(&config_path, &env, &cli).expect("missing config uses defaults");
+    assert_eq!(loaded_default.config.detection.settling_window_min, 0);
+
+    let legacy_toml = "schema_version = 1\n[detection]\nsensitivity = \"balanced\"\n";
+    let loaded_legacy =
+        LoadedConfig::from_toml_str(legacy_toml, &env, &cli).expect("legacy config valid");
+    assert_eq!(loaded_legacy.config.detection.settling_window_min, 0);
+
+    // 2. Template includes settling_window_min = 0 and parses cleanly.
+    init_config_file(&config_path, false).expect("init succeeds");
+    let template_text = fs::read_to_string(&config_path).unwrap();
+    assert!(template_text.contains("settling_window_min = 0"));
+
+    // 3. Bounds 0..=60 accepted; 61 and negative values fail with exit code 2.
+    let valid_60 = LoadedConfig::from_toml_str(
+        "schema_version = 1\n[detection]\nsettling_window_min = 60\n",
+        &env,
+        &cli,
+    )
+    .expect("60 min must be valid");
+    assert_eq!(valid_60.config.detection.settling_window_min, 60);
+
+    let out_of_range = LoadedConfig::from_toml_str(
+        "schema_version = 1\n[detection]\nsettling_window_min = 61\n",
+        &env,
+        &cli,
+    )
+    .expect_err("61 min must fail validation");
+    assert_eq!(out_of_range.exit_code(), ExitCode::UsageOrConfigError);
+
+    let negative_err = LoadedConfig::from_toml_str(
+        "schema_version = 1\n[detection]\nsettling_window_min = -1\n",
+        &env,
+        &cli,
+    )
+    .expect_err("negative settling_window_min must fail");
+    assert_eq!(negative_err.exit_code(), ExitCode::UsageOrConfigError);
+
+    // 4. Env override BPMUTE_DETECTION_SETTLING_WINDOW_MIN overrides TOML and validates bounds.
+    let env_20 = MapEnv::new().with("BPMUTE_DETECTION_SETTLING_WINDOW_MIN", "20");
+    let from_env = LoadedConfig::from_toml_str(
+        "schema_version = 1\n[detection]\nsettling_window_min = 0\n",
+        &env_20,
+        &cli,
+    )
+    .expect("env override should succeed");
+    assert_eq!(from_env.config.detection.settling_window_min, 20);
+
+    let bad_env = MapEnv::new().with("BPMUTE_DETECTION_SETTLING_WINDOW_MIN", "65");
+    let env_err = LoadedConfig::from_toml_str("schema_version = 1\n", &bad_env, &cli)
+        .expect_err("env > 60 must fail validation");
+    assert_eq!(env_err.exit_code(), ExitCode::UsageOrConfigError);
+
+    let invalid_int_env = MapEnv::new().with("BPMUTE_DETECTION_SETTLING_WINDOW_MIN", "twenty");
+    let int_err = LoadedConfig::from_toml_str("schema_version = 1\n", &invalid_int_env, &cli)
+        .expect_err("non-integer env must fail");
+    assert_eq!(int_err.exit_code(), ExitCode::UsageOrConfigError);
+
+    // 5. Patching preserves comments and updates detection.settling_window_min.
+    fs::write(
+        &config_path,
+        "# header\nschema_version = 1\n\n[detection]\n# keep comment\nsensitivity = \"balanced\"\nsettling_window_min = 0 # inline\n",
+    )
+    .unwrap();
+    let patch: ConfigPatch = serde_json::from_str(r#"{"detection": {"settling_window_min": 25}}"#)
+        .expect("patch json parses");
+    assert_eq!(
+        patch.detection,
+        Some(DetectionPatch {
+            settling_window_min: Some(25),
+            ..Default::default()
+        })
+    );
+    let patched = patch_config_file(&config_path, &patch, &env, &cli).expect("patch succeeds");
+    assert_eq!(patched.config.detection.settling_window_min, 25);
+    let disk = fs::read_to_string(&config_path).unwrap();
+    assert!(disk.contains("# keep comment"));
+    assert!(disk.contains("# inline"));
+    assert!(disk.contains("settling_window_min = 25"));
+}

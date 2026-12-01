@@ -1143,3 +1143,166 @@ async fn status_cli_omits_active_hours_arms_at_in_post_sleep_standby() {
 
     daemon.shutdown().await;
 }
+
+#[tokio::test(start_paused = true)]
+async fn test_status_cli_renders_settling_countdown_and_config_cli() {
+    use common::daemon::TestWearableSource;
+
+    let temp = TempDir::new().unwrap();
+    let cfg_dir = temp.path().join("cfg/bpmute");
+    std::fs::create_dir_all(&cfg_dir).unwrap();
+    let cfg_path = cfg_dir.join("config.toml");
+    std::fs::write(
+        &cfg_path,
+        "schema_version = 1\n[detection]\nsettling_window_min = 10\n",
+    )
+    .unwrap();
+
+    let env = MapEnv::new()
+        .with(
+            "XDG_CONFIG_HOME",
+            temp.path().join("cfg").display().to_string(),
+        )
+        .with(
+            "XDG_DATA_HOME",
+            temp.path().join("data").display().to_string(),
+        )
+        .with(
+            "XDG_RUNTIME_DIR",
+            temp.path().join("run").display().to_string(),
+        );
+
+    // 1. `bpmute config validate` and `bpmute config show [--json]` reflect settling_window_min = 10.
+    let (code, val_out, val_err) = run_inproc_cli(&["bpmute", "config", "validate"], &env).await;
+    assert_eq!(code, ExitCode::Success, "stderr: {val_err}");
+    assert!(val_out.contains("Configuration valid"));
+
+    let (code, show_toml, _) = run_inproc_cli(&["bpmute", "config", "show"], &env).await;
+    assert_eq!(code, ExitCode::Success);
+    assert!(
+        show_toml.contains("settling_window_min = 10"),
+        "got:\n{show_toml}"
+    );
+
+    let (code, show_json, _) = run_inproc_cli(&["bpmute", "config", "show", "--json"], &env).await;
+    assert_eq!(code, ExitCode::Success);
+    let parsed_cfg: Value = serde_json::from_str(show_json.trim()).unwrap();
+    assert_eq!(parsed_cfg["config"]["detection"]["settling_window_min"], 10);
+
+    // Invalid value (> 60) via env override fails `bpmute config validate` with exit code 2.
+    let bad_env = env
+        .clone()
+        .with("BPMUTE_DETECTION_SETTLING_WINDOW_MIN", "61");
+    let (bad_code, _, bad_err) = run_inproc_cli(&["bpmute", "config", "validate"], &bad_env).await;
+    assert_eq!(bad_code, ExitCode::UsageOrConfigError, "stderr: {bad_err}");
+
+    // 2. Start daemon with settling_window_min = 10 and test `bpmute status` under VirtualClock.
+    let paths = ResolvedPaths::resolve(None, None, None, &env).unwrap();
+    let loaded = LoadedConfig::load(&paths.config_file, &env, &CliOverrides::default()).unwrap();
+    let t0_utc = Utc.with_ymd_and_hms(2026, 11, 20, 23, 0, 0).unwrap();
+    let t0 = t0_utc.timestamp_millis();
+    let clock = Arc::new(VirtualClock::starting_at(t0_utc));
+    let (source, wearable_tx) = TestWearableSource::new();
+    let daemon = DaemonHandle::spawn(
+        DaemonOptions::for_testing(paths.clone(), loaded, Arc::new(env.clone()), clock)
+            .with_wearable_source(Arc::new(source)),
+    )
+    .await
+    .unwrap();
+
+    let wearable = WearableDescriptor {
+        mac: "AA:BB:CC:DD:EE:64".to_string(),
+        address_type: "public".to_string(),
+        alias: Some("Bed Strap".to_string()),
+        advertised_name: Some("Polar H10".to_string()),
+        supports_rr: true,
+        supports_contact: true,
+    };
+
+    let mut sub = IpcClient::connect(&paths.socket_path).await.unwrap();
+    sub.request("daemon.subscribe", serde_json::json!({}))
+        .await
+        .unwrap();
+    let _snap = sub.next_event().await.unwrap();
+
+    // Idle omits settling_remaining and settling_until_ms.
+    let (code, text_idle, _) = run_inproc_cli(&["bpmute", "status"], &env).await;
+    assert_eq!(code, ExitCode::Success);
+    assert!(!text_idle.contains("settling_remaining:"));
+
+    // Open session at t0 -> settling_until_ms = t0 + 600_000 (10m 0s).
+    wearable_tx
+        .send(WearableEvent::StreamState {
+            wearable: wearable.clone(),
+            state: StreamState {
+                ts_ms: t0,
+                status: StreamStatus::Streaming,
+            },
+        })
+        .await
+        .unwrap();
+    loop {
+        let ev = sub.next_event().await.unwrap();
+        if ev.event == "SessionStarted" {
+            break;
+        }
+    }
+
+    let expected_until = t0 + 600_000;
+    let (code, json_settle, err) = run_inproc_cli(&["bpmute", "status", "--json"], &env).await;
+    assert_eq!(code, ExitCode::Success, "stderr: {err}");
+    let parsed_settle: Value = serde_json::from_str(json_settle.trim()).unwrap();
+    assert_eq!(
+        parsed_settle["settling_until_ms"].as_i64(),
+        Some(expected_until)
+    );
+
+    let (code, text_settle, err) = run_inproc_cli(&["bpmute", "status"], &env).await;
+    assert_eq!(code, ExitCode::Success, "stderr: {err}");
+    assert!(
+        text_settle.contains("settling_remaining: 10m 0s"),
+        "expected initial 10m 0s settling countdown:\n{text_settle}"
+    );
+
+    // Advance VirtualClock by 45s -> 9m 15s remaining.
+    tokio::time::advance(Duration::from_secs(45)).await;
+    let (code, text_mid, err) = run_inproc_cli(&["bpmute", "status"], &env).await;
+    assert_eq!(code, ExitCode::Success, "stderr: {err}");
+    assert!(
+        text_mid.contains("settling_remaining: 9m 15s"),
+        "expected 9m 15s settling countdown:\n{text_mid}"
+    );
+
+    // Complete Warmup + expire Settling Window -> settling_remaining disappears.
+    let next_ts =
+        common::daemon::complete_warmup_and_wait(&wearable_tx, &wearable, &mut sub, t0 + 46_000)
+            .await;
+    common::daemon::send_synthetic_wave_stream(
+        &wearable_tx,
+        &wearable,
+        common::daemon::SyntheticStreamParams {
+            start_ts_ms: next_ts,
+            count_sec: 120,
+            base_bpm: 66.0,
+            bpm_amplitude: 2.0,
+            contact: bpmute::sleep_engine::ContactStatus::Contact,
+        },
+    )
+    .await;
+    loop {
+        let ev = sub.next_event().await.unwrap();
+        if ev.event == "StateChanged" && ev.data.get("settling_until_ms").is_none() {
+            break;
+        }
+    }
+
+    let (code, text_after, _) = run_inproc_cli(&["bpmute", "status"], &env).await;
+    assert_eq!(code, ExitCode::Success);
+    assert!(!text_after.contains("settling_remaining:"));
+    let (code, json_after, _) = run_inproc_cli(&["bpmute", "status", "--json"], &env).await;
+    assert_eq!(code, ExitCode::Success);
+    let parsed_after: Value = serde_json::from_str(json_after.trim()).unwrap();
+    assert!(parsed_after.get("settling_until_ms").is_none());
+
+    daemon.shutdown().await;
+}

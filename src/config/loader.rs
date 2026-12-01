@@ -141,6 +141,13 @@ fn apply_env_overrides(config: &mut Config, env: &dyn EnvSource) -> Result<(), C
     if let Some(val) = non_empty_env(env, "BPMUTE_DETECTION_SENSITIVITY") {
         config.detection.sensitivity = parse_env("BPMUTE_DETECTION_SENSITIVITY", &val)?;
     }
+    if let Some(val) = non_empty_env(env, "BPMUTE_DETECTION_SETTLING_WINDOW_MIN") {
+        config.detection.settling_window_min = val.trim().parse().map_err(|_| {
+            ConfigError::Env(format!(
+                "BPMUTE_DETECTION_SETTLING_WINDOW_MIN: invalid integer '{val}'"
+            ))
+        })?;
+    }
 
     if let Some(val) = non_empty_env(env, "BPMUTE_DETECTION_ADVANCED_P_SLEEP_THRESHOLD") {
         let parsed: f64 = val.trim().parse().map_err(|_| {
