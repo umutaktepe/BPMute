@@ -4,28 +4,64 @@ use rusqlite::params;
 use super::LedgerStore;
 use super::{load_ledger_recompute_input, recompute_and_persist_in_tx};
 use crate::calibration::{
-    BoundaryReason, CalibrationBoundaryRecord, CalibrationState, recompute_calibration,
-    validate_sleep_hr_bpm,
+    BoundaryReason, CALIBRATION_ALGORITHM_VERSION, CalibrationBoundaryRecord, CalibrationState,
+    recompute_calibration, validate_sleep_hr_bpm,
 };
 use crate::storage::schema::generate_uuid_v7_with;
 use crate::storage::{AcceptShiftResult, StorageError};
 
+pub(crate) enum CachedCalibration {
+    Missing,
+    Stale,
+    Current(Box<CalibrationState>),
+}
+
+pub(crate) fn read_cached_calibration(
+    conn: &rusqlite::Connection,
+) -> Result<CachedCalibration, StorageError> {
+    let cached: Option<(i64, String)> = conn
+        .query_row(
+            "SELECT algorithm_version, state_json FROM calibration_state WHERE singleton_id = 1",
+            [],
+            |r| Ok((r.get(0)?, r.get(1)?)),
+        )
+        .optional()?;
+    let Some((row_version, json)) = cached else {
+        return Ok(CachedCalibration::Missing);
+    };
+    if row_version != i64::from(CALIBRATION_ALGORITHM_VERSION) {
+        return Ok(CachedCalibration::Stale);
+    }
+    let state: CalibrationState = serde_json::from_str(&json)?;
+    if state.algorithm_version != CALIBRATION_ALGORITHM_VERSION {
+        return Ok(CachedCalibration::Stale);
+    }
+    Ok(CachedCalibration::Current(Box::new(state)))
+}
+
 impl LedgerStore {
-    /// Returns the cached `CalibrationState` if present, or lazily recomputes it.
+    /// Returns the cached `CalibrationState` if current, or recomputes in memory without
+    /// mutating the ledger.
     pub fn get_calibration_state(&self) -> Result<CalibrationState, StorageError> {
-        let cached: Option<String> = self
-            .conn
-            .query_row(
-                "SELECT state_json FROM calibration_state WHERE singleton_id = 1",
-                [],
-                |r| r.get(0),
-            )
-            .optional()?;
-        if let Some(json) = cached {
-            let state: CalibrationState = serde_json::from_str(&json)?;
-            return Ok(state);
+        match read_cached_calibration(&self.conn)? {
+            CachedCalibration::Current(state) => Ok(*state),
+            CachedCalibration::Stale | CachedCalibration::Missing => self.recompute_from_scratch(),
         }
-        self.recompute_from_scratch()
+    }
+
+    /// Returns the current `CalibrationState`, transactionally upgrading and persisting stale
+    /// cached state (e.g. `algorithm_version` mismatch) along with `wearables.hr_var_floor`.
+    pub fn ensure_calibration_current(
+        &mut self,
+        now_ms: i64,
+    ) -> Result<CalibrationState, StorageError> {
+        match read_cached_calibration(&self.conn)? {
+            CachedCalibration::Current(state) => Ok(*state),
+            CachedCalibration::Stale => {
+                self.write_tx_and_flush(|tx| recompute_and_persist_in_tx(tx, now_ms))
+            }
+            CachedCalibration::Missing => self.recompute_from_scratch(),
+        }
     }
 
     /// Deterministically recomputes `CalibrationState` directly from ledger tables (read-only).

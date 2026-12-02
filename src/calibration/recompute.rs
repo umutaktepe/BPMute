@@ -41,6 +41,10 @@ pub const ETA_MISSED_DWELL_SEC: i32 = -15;
 
 const FLOOR_EB_KAPPA: f64 = 2.0;
 const FLOOR_EWMA_ALPHA: f64 = 0.15;
+/// Upper bound on raw per-session `sleep_hr_var_ratio` observations before EB/EWMA aggregation;
+/// higher ratios (`0.65–0.75`) are retained up to `0.80` so noisy Wearables saturate the `0.40`
+/// floor cap rather than being damped below `0.40` by the `0.25` prior.
+const MAX_OBS_HR_VAR_RATIO: f64 = 0.80;
 
 const TAU_MIN: f64 = -0.03;
 const TAU_MAX: f64 = 0.10;
@@ -172,7 +176,7 @@ impl WearableAccumulator {
             && let Some(obs_ratio) = session.sleep_hr_var_ratio
             && obs_ratio.is_finite()
         {
-            let obs = obs_ratio.clamp(0.05, 0.80);
+            let obs = obs_ratio.clamp(WearableFloor::MIN_HR_VAR_FLOOR, MAX_OBS_HR_VAR_RATIO);
             self.floor_count += 1;
             if self.floor_count <= 6 {
                 self.floor_w_sum += 1.0;
@@ -180,10 +184,16 @@ impl WearableAccumulator {
                 let est = (FLOOR_EB_KAPPA * WearableFloor::DEFAULT_HR_VAR_FLOOR
                     + self.floor_wx_sum)
                     / (FLOOR_EB_KAPPA + self.floor_w_sum);
-                self.hr_var_floor = est.clamp(0.05, 0.80);
+                self.hr_var_floor = est.clamp(
+                    WearableFloor::MIN_HR_VAR_FLOOR,
+                    WearableFloor::MAX_HR_VAR_FLOOR,
+                );
             } else {
                 let next = self.hr_var_floor + FLOOR_EWMA_ALPHA * (obs - self.hr_var_floor);
-                self.hr_var_floor = next.clamp(0.05, 0.80);
+                self.hr_var_floor = next.clamp(
+                    WearableFloor::MIN_HR_VAR_FLOOR,
+                    WearableFloor::MAX_HR_VAR_FLOOR,
+                );
             }
         }
     }

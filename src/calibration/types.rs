@@ -13,7 +13,7 @@ use crate::sleep_engine::{
 };
 
 /// Current calibration algorithm version persisted alongside cached `calibration_state`.
-pub const CALIBRATION_ALGORITHM_VERSION: u32 = 1;
+pub const CALIBRATION_ALGORITHM_VERSION: u32 = 2;
 
 /// User-supplied feedback verdict for a closed `Monitoring Session`.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, clap::ValueEnum)]

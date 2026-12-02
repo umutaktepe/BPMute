@@ -1017,3 +1017,68 @@ fn manual_onset_evidence_prioritizes_pre_candidate_mu_hr_in_recomputation() {
         "delta_hr_onset ({delta}) must anchor to 56.0 - 65.0 (-9.0) rather than 56.0 - 80.0 (-24.0)"
     );
 }
+
+#[test]
+fn calibration_v2_caps_hr_var_floor_at_0_40_and_preserves_low_noise_floors() {
+    assert_eq!(CALIBRATION_ALGORITHM_VERSION, 2);
+    assert_eq!(CalibrationState::default().algorithm_version, 2);
+
+    let noisy_ppg = "wearable-noisy-ppg";
+    let clean_strap = "wearable-clean-strap";
+    let ultra_clean = "wearable-ultra-clean";
+    let wearables = vec![
+        WearableSeedMeta {
+            wearable_id: noisy_ppg.to_string(),
+            supports_rr: false,
+            supports_contact: true,
+        },
+        WearableSeedMeta {
+            wearable_id: clean_strap.to_string(),
+            supports_rr: true,
+            supports_contact: true,
+        },
+        WearableSeedMeta {
+            wearable_id: ultra_clean.to_string(),
+            supports_rr: true,
+            supports_contact: true,
+        },
+    ];
+
+    let mut sessions = Vec::new();
+    for i in 0..10 {
+        let ratio = if i % 2 == 0 { 0.65 } else { 0.75 };
+        sessions.push(make_clean_session(i, noisy_ppg, 66.0, 58.0, ratio));
+    }
+    for i in 10..16 {
+        sessions.push(make_clean_session(i, clean_strap, 66.0, 58.0, 0.12));
+    }
+    for i in 16..26 {
+        sessions.push(make_clean_session(i, ultra_clean, 66.0, 58.0, 0.01));
+    }
+
+    let cal = recompute_calibration(&LedgerRecomputeInput {
+        wearables,
+        sessions,
+        ..Default::default()
+    });
+    assert_eq!(cal.algorithm_version, 2);
+
+    let noisy_floor = cal.wearables[noisy_ppg].hr_var_floor;
+    assert!(
+        (noisy_floor - 0.40).abs() < 1e-12,
+        "noisy wrist PPG with 0.65-0.75 sleep_hr_var_ratio must cap at 0.40, got {noisy_floor}"
+    );
+    assert_eq!(cal.wearable_floor(noisy_ppg).clamped(), 0.40);
+
+    let clean_floor = cal.wearables[clean_strap].hr_var_floor;
+    assert!(
+        (0.10..0.20).contains(&clean_floor),
+        "low-noise wearable must retain individualized floor below 0.40, got {clean_floor}"
+    );
+
+    let ultra_floor = cal.wearables[ultra_clean].hr_var_floor;
+    assert!(
+        (0.05..0.15).contains(&ultra_floor),
+        "ultra-low ratio must respect 0.05 minimum floor, got {ultra_floor}"
+    );
+}

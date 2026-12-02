@@ -213,7 +213,7 @@ impl PersistenceWorker {
                     let _ = init_tx.send(Err(err));
                     return;
                 }
-                let initial_state = match store.get_calibration_state() {
+                let initial_state = match store.ensure_calibration_current(now_ms) {
                     Ok(st) => st,
                     Err(err) => {
                         let _ = init_tx.send(Err(err));

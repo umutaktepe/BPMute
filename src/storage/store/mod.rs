@@ -59,13 +59,28 @@ impl LedgerStore {
         initialize_rw_connection(&conn, Some(db_path))?;
         enforce_private_db_permissions(db_path)?;
 
-        Ok(Self {
+        let mut store = Self {
             conn,
             db_path: db_path.to_path_buf(),
             lock_path: lock_path.to_path_buf(),
             uuid_ctx: ContextV7::new(),
             retention_config: RetentionConfig::default(),
-        })
+        };
+        if matches!(
+            calibration::read_cached_calibration(&store.conn)?,
+            calibration::CachedCalibration::Stale
+        ) {
+            let now_ms = current_unix_ms();
+            let tx = store
+                .conn
+                .transaction_with_behavior(TransactionBehavior::Immediate)?;
+            recompute_and_persist_in_tx(&tx, now_ms)?;
+            tx.commit()?;
+            enforce_private_db_permissions(&store.db_path)?;
+            store.flush_wal()?;
+        }
+
+        Ok(store)
     }
 
     /// Opens an existing SQLite ledger strictly read-only, returning `Ok(None)` if absent.
@@ -321,4 +336,11 @@ pub(crate) fn resolve_table_id_prefix(
             "{entity_name} prefix '{trimmed}' matches multiple {entity_name}s; provide more characters"
         ))),
     }
+}
+
+pub(crate) fn current_unix_ms() -> i64 {
+    std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|d| d.as_millis() as i64)
+        .unwrap_or(0)
 }

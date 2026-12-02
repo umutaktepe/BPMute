@@ -4261,3 +4261,47 @@ fn runtime_settling_window_controls_start_extend_skip_and_preconditions() {
         })
     ));
 }
+
+#[test]
+fn wearable_floor_clamps_to_0_05_through_0_40_at_runtime() {
+    assert_eq!(WearableFloor { hr_var_floor: 0.47 }.clamped(), 0.40);
+    assert_eq!(WearableFloor { hr_var_floor: 0.80 }.clamped(), 0.40);
+    assert_eq!(WearableFloor { hr_var_floor: 0.15 }.clamped(), 0.15);
+    assert_eq!(WearableFloor { hr_var_floor: 0.01 }.clamped(), 0.05);
+    assert_eq!(
+        WearableFloor {
+            hr_var_floor: f64::NAN
+        }
+        .clamped(),
+        WearableFloor::DEFAULT_HR_VAR_FLOOR
+    );
+
+    // Even when a high hr_var_floor (0.47) is passed into SleepEngine, flat Epochs
+    // must not be pushed above 0.40.
+    let mut eng = SleepEngine::new(EngineConfig {
+        detection: DetectionConfig::default(),
+        priors: CalibrationPriors::cold_start(),
+        wearable_floor: WearableFloor { hr_var_floor: 0.47 },
+    });
+    let mut ep_60 = None;
+    for sec in 1..=75_i64 {
+        for out in eng.handle_event(EngineEvent::HrPacket(HrPacket {
+            ts_ms: sec * 1000,
+            bpm: 58.0,
+            rr_ms: vec![],
+            contact_status: ContactStatus::Contact,
+        })) {
+            if let EngineOutput::EpochEmitted(ep) = out
+                && ep.ts_ms >= 60_000
+            {
+                ep_60 = Some(ep);
+            }
+        }
+    }
+    let ep_60 = ep_60.expect("60s epoch emitted");
+    assert!(
+        (ep_60.features.r_var_120s - 0.40).abs() < 1e-12,
+        "flat epoch r_var_120s must be capped at 0.40, got {}",
+        ep_60.features.r_var_120s
+    );
+}

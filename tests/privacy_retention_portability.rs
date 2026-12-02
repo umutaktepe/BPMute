@@ -18,7 +18,8 @@ use tempfile::TempDir;
 
 use common::sample_session_summary as sample_summary;
 use common::storage::{
-    run_inproc_cli, sample_epoch, seed_wearable_and_closed_session, test_paths_and_env,
+    TempStoreEnv, run_inproc_cli, sample_epoch, seed_wearable_and_closed_session,
+    test_paths_and_env,
 };
 
 #[tokio::test]
@@ -2028,4 +2029,163 @@ fn test_without_rowid_cascades_on_wearable_delete_with_zero_freelist() {
         .query_row("PRAGMA freelist_count;", [], |r| r.get(0))
         .unwrap();
     assert_eq!(freelist_count, 0);
+}
+
+fn downgrade_cached_calibration_to_v1(db_path: &std::path::Path, wearable_id: &str, floor: f64) {
+    let conn = Connection::open(db_path).unwrap();
+    let raw_json: String = conn
+        .query_row(
+            "SELECT state_json FROM calibration_state WHERE singleton_id = 1",
+            [],
+            |r| r.get(0),
+        )
+        .unwrap();
+    let mut val: Value = serde_json::from_str(&raw_json).unwrap();
+    val["algorithm_version"] = serde_json::json!(1);
+    val["wearables"][wearable_id]["hr_var_floor"] = serde_json::json!(floor);
+    conn.execute(
+        "UPDATE calibration_state
+         SET algorithm_version = 1, state_json = ?1
+         WHERE singleton_id = 1",
+        rusqlite::params![serde_json::to_string(&val).unwrap()],
+    )
+    .unwrap();
+    conn.execute(
+        "UPDATE wearables SET hr_var_floor = ?1 WHERE id = ?2",
+        rusqlite::params![floor, wearable_id],
+    )
+    .unwrap();
+    conn.execute_batch("PRAGMA wal_checkpoint(TRUNCATE);")
+        .unwrap();
+}
+
+#[test]
+fn test_stale_v1_calibration_state_auto_upgrades_to_v2_on_open_and_load() {
+    let env = TempStoreEnv::new();
+    let db_path = &env.db_path;
+    let lock_path = &env.lock_path;
+
+    let base_ts = 1_700_000_000_000_i64;
+    let wid = {
+        let mut store = LedgerStore::open_read_write(db_path, lock_path).unwrap();
+        let wid = store
+            .upsert_wearable(
+                &WearableDescriptor {
+                    mac: "AA:BB:CC:DD:EE:47".to_string(),
+                    address_type: "public".to_string(),
+                    alias: Some("StaleV1Watch".to_string()),
+                    advertised_name: None,
+                    supports_rr: false,
+                    supports_contact: true,
+                },
+                base_ts,
+            )
+            .unwrap();
+
+        for i in 0..4_i64 {
+            let start = base_ts + i * 86_400_000;
+            let sid = store
+                .open_session(&OpenSessionRequest {
+                    wearable_id: wid.clone(),
+                    start_ts_ms: start,
+                    detection_sensitivity: Sensitivity::Balanced,
+                })
+                .unwrap();
+            let mut summary = sample_summary(start, start + 3_600_000, 57.0);
+            summary.observed_hr_var_ratio = Some(0.69);
+            store
+                .close_session_and_recompute(
+                    &CloseSessionRequest {
+                        session_id: sid,
+                        summary,
+                        trigger_power_action: PowerAction::None,
+                        rapid_resume_within_5m: false,
+                    },
+                    start + 3_600_000,
+                )
+                .unwrap();
+        }
+        wid
+    };
+
+    // Simulate a legacy v1 cached calibration_state with hr_var_floor = 0.47 on disk.
+    downgrade_cached_calibration_to_v1(db_path, &wid, 0.47);
+
+    // Read-only open + get_calibration_state recomputes v2 in memory without mutating disk.
+    let before_bytes = fs::read(db_path).unwrap();
+    {
+        let ro_store = LedgerStore::open_read_only(db_path).unwrap().unwrap();
+        let ro_cal = ro_store.get_calibration_state().unwrap();
+        assert_eq!(ro_cal.algorithm_version, 2);
+        assert!(
+            ro_cal.wearables[&wid].hr_var_floor <= 0.40,
+            "read-only load must recompute capped floor <= 0.40, got {}",
+            ro_cal.wearables[&wid].hr_var_floor
+        );
+    }
+    assert_eq!(
+        fs::read(db_path).unwrap(),
+        before_bytes,
+        "read-only open/load must not mutate stale v1 DB on disk"
+    );
+
+    // Read-write open automatically upgrades and persists v2 in calibration_state and wearables.
+    let store = LedgerStore::open_read_write(db_path, lock_path).unwrap();
+    let cal = store.get_calibration_state().unwrap();
+    assert_eq!(cal.algorithm_version, 2);
+    assert!(
+        cal.wearables[&wid].hr_var_floor <= 0.40,
+        "upgraded calibration_state hr_var_floor must be <= 0.40, got {}",
+        cal.wearables[&wid].hr_var_floor
+    );
+    let wearable = store.get_wearable(&wid).unwrap();
+    assert!(
+        wearable.hr_var_floor <= 0.40,
+        "wearables.hr_var_floor must be synced <= 0.40, got {}",
+        wearable.hr_var_floor
+    );
+    drop(store);
+
+    // Verify persisted SQLite tables directly after RW open.
+    let ro_conn = Connection::open(db_path).unwrap();
+    let (db_ver, db_json): (u32, String) = ro_conn
+        .query_row(
+            "SELECT algorithm_version, state_json FROM calibration_state WHERE singleton_id = 1",
+            [],
+            |r| Ok((r.get(0)?, r.get(1)?)),
+        )
+        .unwrap();
+    assert_eq!(db_ver, 2);
+    let parsed: Value = serde_json::from_str(&db_json).unwrap();
+    assert_eq!(parsed["algorithm_version"], 2);
+    assert!(parsed["wearables"][&wid]["hr_var_floor"].as_f64().unwrap() <= 0.40);
+    let db_floor: f64 = ro_conn
+        .query_row(
+            "SELECT hr_var_floor FROM wearables WHERE id = ?1",
+            rusqlite::params![&wid],
+            |r| r.get(0),
+        )
+        .unwrap();
+    assert!(db_floor <= 0.40);
+    drop(ro_conn);
+
+    // Verify get_calibration_state() stays pure on an open RW store while ensure_calibration_current()
+    // persists the upgrade with the caller's injected timestamp.
+    let mut rw_store = LedgerStore::open_read_write(db_path, lock_path).unwrap();
+    downgrade_cached_calibration_to_v1(db_path, &wid, 0.47);
+    let pure_cal = rw_store.get_calibration_state().unwrap();
+    assert_eq!(pure_cal.algorithm_version, 2);
+    assert!(pure_cal.wearables[&wid].hr_var_floor <= 0.40);
+    assert_eq!(
+        rw_store.get_wearable(&wid).unwrap().hr_var_floor,
+        0.47,
+        "pure get_calibration_state() must not mutate wearables.hr_var_floor on disk"
+    );
+
+    let upgraded = rw_store
+        .ensure_calibration_current(base_ts + 500_000_000)
+        .unwrap();
+    assert_eq!(upgraded.algorithm_version, 2);
+    assert!(upgraded.wearables[&wid].hr_var_floor <= 0.40);
+    assert!(rw_store.get_wearable(&wid).unwrap().hr_var_floor <= 0.40);
 }

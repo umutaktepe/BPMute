@@ -255,13 +255,18 @@ pub struct WearableFloor {
 }
 
 impl WearableFloor {
+    /// Minimum allowed per-Wearable `R_var` floor.
+    pub const MIN_HR_VAR_FLOOR: f64 = 0.05;
+    /// Maximum allowed per-Wearable `R_var` floor, aligned with `SleepNREM` `R_var` center (`0.40`, ADR-0018).
+    pub const MAX_HR_VAR_FLOOR: f64 = 0.40;
     /// Default non-zero `R_var` floor preventing false flatline/zero-variance artifacts.
     pub const DEFAULT_HR_VAR_FLOOR: f64 = 0.25;
 
-    /// Returns the floor clamped into `[0.05, 0.80]`.
+    /// Returns the floor clamped into `[0.05, 0.40]`.
     pub fn clamped(self) -> f64 {
         if self.hr_var_floor.is_finite() {
-            self.hr_var_floor.clamp(0.05, 0.80)
+            self.hr_var_floor
+                .clamp(Self::MIN_HR_VAR_FLOOR, Self::MAX_HR_VAR_FLOOR)
         } else {
             Self::DEFAULT_HR_VAR_FLOOR
         }

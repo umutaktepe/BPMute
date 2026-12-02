@@ -707,3 +707,124 @@ async fn test_ledger_bundle_v2_round_trip_and_v1_bundle_restore() {
         .unwrap();
     assert_eq!(freelist_count, 0);
 }
+
+#[test]
+fn test_ledger_bundle_round_trip_yields_identical_v2_calibration_and_capped_hr_var_floor() {
+    let store1_env = TempStoreEnv::new();
+    let base_ts = 1_700_200_000_000_i64;
+
+    let (wid1, expected_cal) = {
+        let mut store1 =
+            LedgerStore::open_read_write(&store1_env.db_path, &store1_env.lock_path).unwrap();
+        let wid = store1
+            .upsert_wearable(
+                &WearableDescriptor {
+                    mac: "AA:11:22:33:44:67".to_string(),
+                    address_type: "public".to_string(),
+                    alias: Some("PpgFloorWatch".to_string()),
+                    advertised_name: Some("PpgFloorWatch".to_string()),
+                    supports_rr: false,
+                    supports_contact: true,
+                },
+                base_ts,
+            )
+            .unwrap();
+
+        for i in 0..4_i64 {
+            let start = base_ts + i * 86_400_000;
+            let sid = store1
+                .open_session(&OpenSessionRequest {
+                    wearable_id: wid.clone(),
+                    start_ts_ms: start,
+                    detection_sensitivity: Sensitivity::Balanced,
+                })
+                .unwrap();
+            let mut summary = sample_summary(start, start + 3_600_000, 57.0);
+            summary.observed_hr_var_ratio = Some(0.70);
+            store1
+                .close_session_and_recompute(
+                    &CloseSessionRequest {
+                        session_id: sid,
+                        summary,
+                        trigger_power_action: PowerAction::None,
+                        rapid_resume_within_5m: false,
+                    },
+                    start + 3_600_000,
+                )
+                .unwrap();
+        }
+        let cal = store1.get_calibration_state().unwrap();
+        assert_eq!(cal.algorithm_version, 2);
+        assert!((cal.wearables[&wid].hr_var_floor - 0.40).abs() < 1e-12);
+        (wid, cal)
+    };
+
+    // Export bundle and simulate a pre-v2 bundle carrying uncapped wearables[0].hr_var_floor = 0.47.
+    let bundle_path = store1_env.temp.path().join("v2_floor_bundle.json");
+    let store1_ro = LedgerStore::open_read_only(&store1_env.db_path)
+        .unwrap()
+        .unwrap();
+    store1_ro
+        .export_bundle(
+            &bundle_path,
+            ExportBundleOptions {
+                include_epochs: true,
+                include_wearables: true,
+                include_raw: false,
+            },
+            base_ts + 500_000_000,
+        )
+        .unwrap();
+
+    let mut bundle_val: Value =
+        serde_json::from_str(&fs::read_to_string(&bundle_path).unwrap()).unwrap();
+    bundle_val["wearables"][0]["hr_var_floor"] = json!(0.47);
+    let legacy_floor_bundle_path = store1_env.temp.path().join("legacy_floor_bundle.json");
+    fs::write(
+        &legacy_floor_bundle_path,
+        serde_json::to_string_pretty(&bundle_val).unwrap(),
+    )
+    .unwrap();
+
+    // Import into store2 and verify deterministic v2 calibration + capped wearables.hr_var_floor.
+    let store2_env = TempStoreEnv::new();
+    let mut store2 =
+        LedgerStore::open_read_write(&store2_env.db_path, &store2_env.lock_path).unwrap();
+    let (_sum, imported_cal) = store2
+        .import_bundle(
+            &legacy_floor_bundle_path,
+            ImportMode::Replace,
+            false,
+            base_ts + 600_000_000,
+        )
+        .unwrap();
+    assert_eq!(imported_cal, expected_cal);
+    assert_eq!(store2.get_calibration_state().unwrap(), expected_cal);
+    assert!((store2.get_wearable(&wid1).unwrap().hr_var_floor - 0.40).abs() < 1e-12);
+
+    // Re-export from store2 and import into store3 to verify full round-trip determinism.
+    let reexported_path = store2_env.temp.path().join("reexported.json");
+    store2
+        .export_bundle(
+            &reexported_path,
+            ExportBundleOptions {
+                include_epochs: true,
+                include_wearables: true,
+                include_raw: false,
+            },
+            base_ts + 700_000_000,
+        )
+        .unwrap();
+    let store3_env = TempStoreEnv::new();
+    let mut store3 =
+        LedgerStore::open_read_write(&store3_env.db_path, &store3_env.lock_path).unwrap();
+    let (_sum3, roundtrip_cal) = store3
+        .import_bundle(
+            &reexported_path,
+            ImportMode::Merge,
+            false,
+            base_ts + 800_000_000,
+        )
+        .unwrap();
+    assert_eq!(roundtrip_cal, expected_cal);
+}
