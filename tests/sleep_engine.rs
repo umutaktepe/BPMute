@@ -4305,3 +4305,284 @@ fn wearable_floor_clamps_to_0_05_through_0_40_at_runtime() {
         ep_60.features.r_var_120s
     );
 }
+
+fn feed_flat_features_series(
+    eng: &mut SleepEngine,
+    ts: &mut i64,
+    count: usize,
+    hr_bpm_60s: f64,
+    z_hr: f64,
+    hr_slope_4m: f64,
+    r_var_120s: f64,
+) -> Vec<Epoch> {
+    use bpmute::sleep_engine::EpochFeatures;
+
+    let feat = EpochFeatures {
+        hr_bpm_60s,
+        z_hr,
+        hr_slope_4m,
+        r_var_120s,
+        ln_rmssd_60s: None,
+        delta_ln_rmssd_60s: None,
+        rmssd_sdnn_120s: None,
+    };
+    let mut emitted = Vec::with_capacity(count);
+    for _ in 0..count {
+        for out in eng.feed_epoch_features(*ts, feat.clone(), false, 1.0, false) {
+            if let EngineOutput::EpochEmitted(ep) = out {
+                emitted.push(ep);
+            }
+        }
+        *ts += 15_000;
+    }
+    emitted
+}
+
+fn calibrated_priors_for_guard(
+    maturity: CalibrationMaturity,
+    mu_wake: f64,
+    mu_sleep: f64,
+    wake_mad_s: f64,
+) -> CalibrationPriors {
+    CalibrationPriors {
+        maturity,
+        mu_wake: Some(mu_wake),
+        wake_median: Some(mu_wake),
+        sigma_wake: Some(2.2),
+        mu_sleep: Some(mu_sleep),
+        delta_hr_onset: Some(mu_sleep - mu_wake),
+        mu_ln_rmssd_sleep: None,
+        tau_p_sleep_offset: 0.0,
+        dwell_adjust_sec: 0,
+        wake_mad_s: Some(wake_mad_s),
+    }
+}
+
+fn replay_1hz_bpm_stream(
+    eng: &mut SleepEngine,
+    duration_sec: i64,
+    bpm_at: impl Fn(i64) -> f64,
+) -> Vec<EngineOutput> {
+    eng.handle_event(EngineEvent::StreamState(StreamState {
+        ts_ms: 0,
+        status: StreamStatus::Streaming,
+    }));
+    let mut out = Vec::new();
+    for sec in 1..=duration_sec {
+        out.extend(eng.handle_event(EngineEvent::HrPacket(HrPacket {
+            ts_ms: sec * 1000,
+            bpm: bpm_at(sec),
+            rr_ms: vec![],
+            contact_status: ContactStatus::Contact,
+        })));
+    }
+    out
+}
+
+#[test]
+fn post_warmup_flat_slope_sleep_plateau_does_not_collapse_quiet_wake_baseline() {
+    let mut eng = default_engine();
+    eng.handle_event(EngineEvent::StreamState(StreamState {
+        ts_ms: 0,
+        status: StreamStatus::Streaming,
+    }));
+
+    let mut ts = 15_000_i64;
+    feed_flat_features_series(&mut eng, &mut ts, 32, 68.0, 0.0, 0.0, 1.0);
+    assert_eq!(eng.state(), DetectorState::Monitoring);
+
+    // Sustained sleep-level plateau (z_HR = -5.0 < -2.5) with flat/positive 4-min slope
+    // and elevated r_var (1.65 <= 1.80) causing transient P(SleepNREM) < 0.30.
+    let plateau = feed_flat_features_series(&mut eng, &mut ts, 48, 58.0, -5.0, 0.05, 1.65);
+    assert_eq!(plateau.len(), 48);
+    for ep in plateau {
+        assert!(
+            ep.p_sleep < 0.30,
+            "test precondition: transient dip must have P(SleepNREM) < 0.30, got {}",
+            ep.p_sleep
+        );
+        assert!(
+            (ep.baseline_mu_hr - 68.0).abs() < 1e-6,
+            "Quiet-Wake Baseline collapsed during flat/positive-slope sleep plateau: baseline_mu_hr={:.2}",
+            ep.baseline_mu_hr
+        );
+    }
+}
+
+#[test]
+fn calibrated_sleep_band_guard_blocks_learning_and_calibrated_but_bypasses_anomalous() {
+    // 1. Learning and Calibrated non-Anomalous Sessions reject epochs in the personal mu_sleep band
+    //    even when z_HR >= -2.5 (e.g., Warmup at 64 bpm, mu_sleep=60 bpm, epoch at 60.5 bpm -> z=-1.75).
+    for (label, maturity, warmup_epochs) in [
+        ("learning", CalibrationMaturity::Learning, 32_usize),
+        ("calibrated", CalibrationMaturity::Calibrated, 20_usize),
+    ] {
+        let mut eng = SleepEngine::new(EngineConfig {
+            detection: DetectionConfig::default(),
+            priors: calibrated_priors_for_guard(maturity, 68.0, 60.0, 2.5),
+            wearable_floor: WearableFloor::default(),
+        });
+        let mut ts = 15_000_i64;
+        feed_flat_features_series(&mut eng, &mut ts, warmup_epochs, 64.0, 0.0, 0.0, 1.0);
+        assert_eq!(eng.state(), DetectorState::Monitoring);
+        assert!(
+            !eng.is_session_anomalous(),
+            "{label} session at 64 vs 68 bpm should not be anomalous"
+        );
+
+        let blocked = feed_flat_features_series(&mut eng, &mut ts, 48, 60.5, -1.75, 0.0, 1.65);
+        for ep in blocked {
+            assert!(
+                (ep.baseline_mu_hr - 64.0).abs() < 1e-6,
+                "{label} personal mu_sleep guard must block 60.5 bpm (baseline_mu_hr={:.2})",
+                ep.baseline_mu_hr
+            );
+        }
+    }
+
+    // 2. Anomalous Session bypasses the personal mu_sleep guard and falls back to within-session
+    //    z_HR < -2.5 only: Warmup at 63 vs wake_median=76 (anomalous) adapts to 60.5 (z=-1.25),
+    //    but still rejects 54.0 (z=-3.25 < -2.5).
+    let mut eng_anom = SleepEngine::new(EngineConfig {
+        detection: DetectionConfig::default(),
+        priors: calibrated_priors_for_guard(CalibrationMaturity::Calibrated, 76.0, 60.0, 2.0),
+        wearable_floor: WearableFloor::default(),
+    });
+    let mut ts = 15_000_i64;
+    feed_flat_features_series(&mut eng_anom, &mut ts, 20, 63.0, 0.0, 0.0, 1.0);
+    assert_eq!(eng_anom.state(), DetectorState::Monitoring);
+    assert!(
+        eng_anom.is_session_anomalous(),
+        "63 vs 76 bpm must mark session anomalous"
+    );
+
+    let adapted = feed_flat_features_series(&mut eng_anom, &mut ts, 48, 60.5, -1.25, 0.0, 1.0);
+    let last_mu = adapted.last().expect("adapted epoch").baseline_mu_hr;
+    assert!(
+        (last_mu - 60.5).abs() < 1e-6,
+        "Anomalous Session must bypass mu_sleep guard and adapt within-session to 60.5 bpm, got {last_mu:.2}"
+    );
+
+    let rejected = feed_flat_features_series(&mut eng_anom, &mut ts, 48, 54.0, -3.25, 0.0, 1.65);
+    for ep in rejected {
+        assert!(
+            (ep.baseline_mu_hr - 60.5).abs() < 1e-6,
+            "Anomalous Session must still enforce z_HR < -2.5 guard against 54.0 bpm, got {:.2}",
+            ep.baseline_mu_hr
+        );
+    }
+
+    // 3. Sleep-band ceiling never blocks waking HR above mu_wake - 2.0 * sigma_hr:
+    //    mu_wake=64.0, mu_sleep=61.0, sigma_hr=2.0 -> mu_wake - 2*sigma = 60.0 < mu_sleep + 2 = 63.0;
+    //    60.5 bpm (z=-1.75) must still re-anchor normally.
+    let mut eng_bound = SleepEngine::new(EngineConfig {
+        detection: DetectionConfig::default(),
+        priors: calibrated_priors_for_guard(CalibrationMaturity::Calibrated, 64.0, 61.0, 2.0),
+        wearable_floor: WearableFloor::default(),
+    });
+    let mut ts = 15_000_i64;
+    feed_flat_features_series(&mut eng_bound, &mut ts, 20, 64.0, 0.0, 0.0, 1.0);
+    let bounded = feed_flat_features_series(&mut eng_bound, &mut ts, 48, 60.5, -1.75, 0.0, 1.0);
+    let bound_mu = bounded.last().expect("bounded epoch").baseline_mu_hr;
+    assert!(
+        (bound_mu - 60.5).abs() < 1e-6,
+        "ceiling must never block waking HR above mu_wake - 2*sigma_hr (60.0), got {bound_mu:.2}"
+    );
+}
+
+#[test]
+fn calm_wake_settling_post_workout_recovery_and_calibrated_settling_window_preserved() {
+    let last_baseline_mu = |out: &[EngineOutput]| -> f64 {
+        out.iter()
+            .rev()
+            .find_map(|o| match o {
+                EngineOutput::EpochEmitted(ep) => Some(ep.baseline_mu_hr),
+                _ => None,
+            })
+            .expect("final epoch emitted")
+    };
+    let has_confirmed = |out: &[EngineOutput]| -> bool {
+        out.iter().any(|o| {
+            matches!(
+                o,
+                EngineOutput::StateChanged {
+                    to: DetectorState::Confirmed,
+                    ..
+                }
+            )
+        })
+    };
+
+    // 1. Normal calm-wake HR settling (78 -> 73 bpm, z_HR ~ -2.0 to -1.5) via HrPacket stream
+    //    must re-anchor Quiet-Wake Baseline down to ~73 bpm with zero false positives.
+    let mut eng_calm = SleepEngine::new(EngineConfig {
+        detection: DetectionConfig::default(),
+        priors: calibrated_priors_for_guard(CalibrationMaturity::Calibrated, 76.0, 62.0, 2.4),
+        wearable_floor: WearableFloor::default(),
+    });
+    let calm_out = replay_1hz_bpm_stream(&mut eng_calm, 1600, |sec| {
+        let base = if sec <= 360 {
+            78.0
+        } else if sec <= 600 {
+            78.0 - 5.0 * (sec - 360) as f64 / 240.0
+        } else {
+            73.0
+        };
+        base + 3.2 * (sec as f64 * 0.23).sin() + 1.2 * (sec as f64 * 0.51).cos()
+    });
+    assert!(
+        !has_confirmed(&calm_out),
+        "calm-wake 78 -> 73 bpm settling must produce zero false positives"
+    );
+    let final_calm_mu = last_baseline_mu(&calm_out);
+    assert!(
+        (71.5..=74.5).contains(&final_calm_mu),
+        "calm-wake 78 -> 73 bpm must re-anchor Quiet-Wake Baseline near 73 bpm, got {final_calm_mu:.2}"
+    );
+
+    // 2. Active ColdStart post-workout recovery plateauing at quiet-wake HR well below Warmup
+    //    (z_HR < -2.5 relative to Warmup) must still re-anchor during recovery clear window.
+    let mut eng_recovery = default_engine();
+    let rec_out = replay_1hz_bpm_stream(&mut eng_recovery, 1500, |sec| {
+        let base = if sec <= 540 {
+            68.0 + 26.0 * (-3.2 * (sec - 1) as f64 / 540.0).exp()
+        } else {
+            68.0
+        };
+        base + 2.4 * (sec as f64 * 0.29).sin()
+    });
+    assert!(
+        !has_confirmed(&rec_out),
+        "post-workout recovery must produce zero false positives"
+    );
+    let final_rec_mu = last_baseline_mu(&rec_out);
+    assert!(
+        (66.5..=70.0).contains(&final_rec_mu),
+        "post-workout recovery must re-anchor Quiet-Wake Baseline near 68 bpm, got {final_rec_mu:.2}"
+    );
+
+    // 3. Settling Window reclining adaptation in Calibrated mode still adapts even into mu_sleep band.
+    let mut eng_settle = SleepEngine::new(EngineConfig {
+        detection: DetectionConfig {
+            settling_window_min: 20,
+            ..DetectionConfig::default()
+        },
+        priors: calibrated_priors_for_guard(CalibrationMaturity::Calibrated, 72.0, 61.0, 2.4),
+        wearable_floor: WearableFloor::default(),
+    });
+    let settle_out = replay_1hz_bpm_stream(&mut eng_settle, 1300, |sec| {
+        let base = if sec <= 360 {
+            72.0
+        } else if sec <= 660 {
+            72.0 - 11.0 * (sec - 360) as f64 / 300.0
+        } else {
+            61.0
+        };
+        base + 0.5 * (sec as f64 * 0.4).sin()
+    });
+    let last_settle_mu = last_baseline_mu(&settle_out);
+    assert!(
+        (60.0..=62.5).contains(&last_settle_mu),
+        "Calibrated Settling Window must adapt reclining baseline near 61 bpm, got {last_settle_mu:.2}"
+    );
+}

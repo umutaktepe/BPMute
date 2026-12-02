@@ -3,6 +3,7 @@
 use std::collections::VecDeque;
 
 use crate::sleep_engine::ppg::{RawEpochMetrics, SIGMA_MIN_BPM, quantile};
+use crate::sleep_engine::types::{CalibrationMaturity, CalibrationPriors};
 
 const MAX_BASELINE_EPOCHS: usize = 72; // 18 min at 15 s cadence
 const MAX_BASELINE_AGE_MS: i64 = 900_000; // 15 min trailing calm-wake window
@@ -12,6 +13,8 @@ const MIN_RETAINED_EPOCHS: usize = 4;
 const SPIKE_MULTIPLIER: f64 = 1.15; // Exclude > +15% ActiveWake spikes
 const MAX_REANCHOR_NEG_SLOPE: f64 = -0.15; // bpm/min: block N1 deceleration descent
 const MAX_REANCHOR_POS_SLOPE: f64 = 0.75; // bpm/min: exclude rising edges of ActiveWake spikes
+const FLAT_REANCHOR_DEEP_DROP_SIGMA: f64 = 2.5; // z_HR < -2.5 guard on flat/positive slopes
+const SLEEP_BAND_MARGIN_BPM: f64 = 2.0; // calibrated mu_sleep band margin on flat/positive slopes
 const WARMUP_RECOVERY_MIN_EPOCHS: u32 = 2; // require >= 30 s steep recovery in Warmup
 const CALM_RECOVERY_CLEAR_EPOCHS: u32 = 8; // 2 min calm non-descending wake ends post-activity recovery
 
@@ -158,13 +161,14 @@ impl QuietWakeBaseline {
         self.try_record_epoch(raw);
     }
 
-    /// Applies post-warmup adaptive re-anchoring and freeze hysteresis rules (ADR-0004).
+    /// Applies post-warmup adaptive re-anchoring and freeze hysteresis rules (ADR-0004, ADR-0018).
     pub fn update_post_warmup(
         &mut self,
         raw: &RawEpochMetrics,
         p_sleep: f64,
         in_candidate_or_later: bool,
-        calibrated_wake_hr: Option<f64>,
+        priors: &CalibrationPriors,
+        anomalous: bool,
     ) {
         if in_candidate_or_later || p_sleep >= 0.30 {
             self.frozen = true;
@@ -176,6 +180,7 @@ impl QuietWakeBaseline {
             return;
         };
 
+        let calibrated_wake_hr = priors.wake_median.or(priors.mu_wake);
         if raw.hr_slope_4m < MAX_REANCHOR_NEG_SLOPE {
             self.calm_recovery_clear_streak = 0;
             if self.candidate_seen {
@@ -207,9 +212,49 @@ impl QuietWakeBaseline {
             }
         } else if self.post_activity_recovery_active {
             self.advance_calm_recovery_clear();
+        } else if self.should_block_flat_reanchor(
+            raw.hr_bpm_60s,
+            priors,
+            calibrated_wake_hr,
+            anomalous,
+        ) {
+            return;
         }
 
         self.try_record_epoch(raw);
+    }
+
+    fn should_block_flat_reanchor(
+        &self,
+        hr_bpm_60s: f64,
+        priors: &CalibrationPriors,
+        calibrated_wake_hr: Option<f64>,
+        anomalous: bool,
+    ) -> bool {
+        let sigma = self.sigma_hr();
+        if self
+            .mu_hr
+            .is_some_and(|mu| hr_bpm_60s < mu - FLAT_REANCHOR_DEEP_DROP_SIGMA * sigma)
+        {
+            return true;
+        }
+        if anomalous
+            || !matches!(
+                priors.maturity,
+                CalibrationMaturity::Learning | CalibrationMaturity::Calibrated
+            )
+        {
+            return false;
+        }
+        let Some(mu_sleep) = priors.mu_sleep else {
+            return false;
+        };
+        let raw_ceiling = mu_sleep + SLEEP_BAND_MARGIN_BPM;
+        let sleep_band_ceiling = match calibrated_wake_hr {
+            Some(wake_hr) => raw_ceiling.min(wake_hr - 2.0 * sigma),
+            None => raw_ceiling,
+        };
+        hr_bpm_60s <= sleep_band_ceiling
     }
 
     /// Adapts `Quiet-Wake Baseline` to calm reclining `Epochs` during an active `Settling Window`.

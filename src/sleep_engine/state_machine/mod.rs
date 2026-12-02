@@ -602,16 +602,12 @@ impl SleepEngine {
                     if settling_active {
                         self.baseline.update_settling(raw_ref);
                     } else {
-                        let calibrated_wake_hr = self
-                            .config
-                            .priors
-                            .wake_median
-                            .or(self.config.priors.mu_wake);
                         self.baseline.update_post_warmup(
                             raw_ref,
                             p_sleep,
                             false,
-                            calibrated_wake_hr,
+                            &self.config.priors,
+                            self.anomalous,
                         );
                     }
                     if self.stabilization_remaining_epochs > 0 {
