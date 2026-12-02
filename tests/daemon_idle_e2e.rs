@@ -701,13 +701,13 @@ async fn test_virtual_time_live_debounced_desktop_activity_cancels_candidate_and
     // just before crossing Candidate threshold.
     let mut ts = after_warmup_ts;
     let mut frozen_in_monitoring = false;
-    for step in 0..40 {
+    for step in 0..60 {
         send_sleep_descent_stream(
             &wearable_tx,
             &desc,
             ts,
             15,
-            68.0 - (step as f64) * 0.25,
+            68.0 - (step as f64) * 0.12,
             56.0,
         )
         .await;

@@ -78,14 +78,21 @@ impl HmmFilter {
         // 2. Emission log-likelihoods in log space
         let z_params = [(2.2, 1.6), (0.0, 1.0), (expected_z_sleep, 1.0)];
         let slope_params = [(0.0, 1.60), (0.0, 0.55), (-0.20, 0.28)];
-        let rvar_params = [(1.75, 0.55), (0.85, 0.30), (0.40, 0.14)];
+        let rvar_params = [(1.75, 0.55), (0.85, 0.30), (0.40, 0.24)];
         let d_rmssd_params = [(-0.25, 0.55), (0.0, 0.55), (0.20, 0.55)];
         let ratio_params = [(0.45, 0.50), (0.62, 0.50), (1.05, 0.52)];
 
         let mut log_post = [0.0_f64; 3];
         for k in 0..3 {
             let mut ll = pred[k].ln();
-            ll += student_t_log_pdf_nu3(features.z_hr, z_params[k].0, z_params[k].1);
+            // SleepNREM z_HR lower tail is one-sided: heart rates deeper than expected_z_sleep
+            // retain peak SleepNREM log-likelihood while QuietWake/ActiveWake penalize normally.
+            let z_eval = if k == STATE_SLEEP_NREM && features.z_hr < z_params[k].0 {
+                z_params[k].0
+            } else {
+                features.z_hr
+            };
+            ll += student_t_log_pdf_nu3(z_eval, z_params[k].0, z_params[k].1);
             // ActiveWake models upward surges/oscillations (sigma_pos = 1.60), not steep
             // downward recovery/sleep re-entry; tighten its negative slope tail so rapid
             // deceleration cannot beat QuietWake or SleepNREM.
@@ -168,17 +175,53 @@ mod tests {
 
         let mut filter_bpm_only = HmmFilter::new();
         let p_bpm_only = filter_bpm_only.step(&features, false, -2.4);
-        let expected_bpm_only = [0.000_503_090_205, 0.165_558_158_444, 0.833_938_751_352];
+        let expected_bpm_only = [0.000_739_080_349, 0.243_218_373_964, 0.756_042_545_687];
         for (got, exp) in p_bpm_only.iter().zip(expected_bpm_only) {
             assert!((got - exp).abs() < 1e-11, "got {got}, expected {exp}");
         }
 
         let mut filter_bpm_rr = HmmFilter::new();
         let p_bpm_rr = filter_bpm_rr.step(&features, true, -2.4);
-        let expected_bpm_rr = [0.000_157_195_882, 0.102_159_362_773, 0.897_683_441_345];
+        let expected_bpm_rr = [0.000_239_521_723, 0.155_661_753_445, 0.844_098_724_831];
         for (got, exp) in p_bpm_rr.iter().zip(expected_bpm_rr) {
             assert!((got - exp).abs() < 1e-11, "got {got}, expected {exp}");
         }
+
+        // Exact HRV marginalization parity: hrv_valid=true with None HRV matches hrv_valid=false.
+        let features_no_hrv = EpochFeatures {
+            ln_rmssd_60s: None,
+            delta_ln_rmssd_60s: None,
+            rmssd_sdnn_120s: None,
+            ..features
+        };
+        let mut filter_missing_hrv = HmmFilter::new();
+        let p_missing_hrv = filter_missing_hrv.step(&features_no_hrv, true, -2.4);
+        for (got, exp) in p_missing_hrv.iter().zip(expected_bpm_only) {
+            assert!((got - exp).abs() < 1e-11, "got {got}, expected {exp}");
+        }
+    }
+
+    #[test]
+    fn sleep_nrem_z_hr_lower_tail_is_one_sided_and_monotone_below_expected_z() {
+        let base_features = |z_hr: f64| EpochFeatures {
+            hr_bpm_60s: 55.0,
+            z_hr,
+            hr_slope_4m: -0.15,
+            r_var_120s: 0.90,
+            ln_rmssd_60s: None,
+            delta_ln_rmssd_60s: None,
+            rmssd_sdnn_120s: None,
+        };
+        let step_once = |z_hr: f64| HmmFilter::new().step(&base_features(z_hr), false, -2.4);
+
+        let p_expected = step_once(-2.4);
+        let p_deep = step_once(-3.6);
+        let p_deeper = step_once(-5.2);
+
+        assert!(p_deep[STATE_SLEEP_NREM] > p_expected[STATE_SLEEP_NREM]);
+        assert!(p_deeper[STATE_SLEEP_NREM] > p_deep[STATE_SLEEP_NREM]);
+        assert!(p_deep[STATE_QUIET_WAKE] < p_expected[STATE_QUIET_WAKE]);
+        assert!(p_deeper[STATE_QUIET_WAKE] < p_deep[STATE_QUIET_WAKE]);
     }
 
     #[test]

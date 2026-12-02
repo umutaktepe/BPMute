@@ -4391,9 +4391,9 @@ fn post_warmup_flat_slope_sleep_plateau_does_not_collapse_quiet_wake_baseline() 
     feed_flat_features_series(&mut eng, &mut ts, 32, 68.0, 0.0, 0.0, 1.0);
     assert_eq!(eng.state(), DetectorState::Monitoring);
 
-    // Sustained sleep-level plateau (z_HR = -5.0 < -2.5) with flat/positive 4-min slope
-    // and elevated r_var (1.65 <= 1.80) causing transient P(SleepNREM) < 0.30.
-    let plateau = feed_flat_features_series(&mut eng, &mut ts, 48, 58.0, -5.0, 0.05, 1.65);
+    // Sustained sleep-level plateau (z_HR = -3.0 < -2.5) with flat/positive 4-min slope
+    // and elevated r_var (1.75 <= 1.80) causing transient P(SleepNREM) < 0.30.
+    let plateau = feed_flat_features_series(&mut eng, &mut ts, 48, 62.0, -3.0, 0.05, 1.75);
     assert_eq!(plateau.len(), 48);
     for ep in plateau {
         assert!(
@@ -4610,7 +4610,7 @@ fn candidate_sleep_features() -> bpmute::sleep_engine::EpochFeatures {
 }
 
 fn candidate_sub_threshold_features() -> bpmute::sleep_engine::EpochFeatures {
-    make_candidate_features(66.5, -0.6, 0.0, 1.08, None)
+    make_candidate_features(67.6, -0.2, 0.20, 1.08, None)
 }
 
 fn first_emitted_epoch(out: &[EngineOutput]) -> &Epoch {
@@ -4857,5 +4857,77 @@ fn non_consecutive_dips_preserve_candidate_and_desktop_activity_cancels_immediat
         eng_rr.state(),
         DetectorState::Confirmed,
         "paused hrv_valid=false dips must not dilute BPM+RR hrv_frac or shift required dwell to 300 s"
+    );
+}
+
+#[test]
+fn deep_bradycardia_below_expected_z_sleep_strengthens_sleep_posterior() {
+    let run_single_post_warmup_epoch = |z_hr: f64| -> f64 {
+        let mut eng = default_engine();
+        let mut ts = 15_000_i64;
+        feed_flat_features_series(&mut eng, &mut ts, 32, 68.0, 0.0, 0.0, 1.0);
+        assert_eq!(eng.state(), DetectorState::Monitoring);
+        let feat = make_candidate_features(68.0 + z_hr * 2.0, z_hr, -0.10, 0.85, None);
+        let out = eng.feed_epoch_features(ts, feat, false, 1.0, false);
+        first_emitted_epoch(&out).p_sleep
+    };
+
+    let p_at_expected = run_single_post_warmup_epoch(-2.4);
+    let p_deep = run_single_post_warmup_epoch(-5.5);
+    assert!(
+        p_deep > p_at_expected,
+        "deeper bradycardia (z_HR=-5.5) must strengthen P(SleepNREM) relative to expected_z_sleep=-2.4 \
+         (got p_deep={p_deep:.4} vs p_at_expected={p_at_expected:.4})"
+    );
+}
+
+#[test]
+fn sustained_sleep_drop_with_wrist_ppg_rvar_oscillations_confirms_without_collapse() {
+    let mut eng = default_engine();
+    let mut ts = 15_000_i64;
+    feed_flat_features_series(&mut eng, &mut ts, 32, 72.0, 0.0, 0.0, 1.0);
+    assert_eq!(eng.state(), DetectorState::Monitoring);
+
+    // Motionless flat-HR waking plateau near/above Quiet-Wake Baseline (r_var=0.40) stays zero-FP.
+    for &(z_hr, hr) in &[(0.0, 72.0), (0.5, 73.0)] {
+        let wake_ep = feed_flat_features_series(&mut eng, &mut ts, 24, hr, z_hr, 0.0, 0.40);
+        assert_eq!(
+            eng.state(),
+            DetectorState::Monitoring,
+            "flat-HR waking plateau at z_HR={z_hr} must stay in Monitoring"
+        );
+        assert!(
+            wake_ep.iter().all(|ep| ep.p_sleep < 0.50),
+            "flat-HR waking plateau at z_HR={z_hr} must keep P(SleepNREM) < 0.50"
+        );
+    }
+
+    // Sustained -3 sigma to -5 sigma sleep drop with realistic wrist-PPG oscillations (R_var in 0.8..=1.2).
+    let r_vars = [0.82, 0.96, 1.12, 1.05, 0.88, 1.18];
+    let z_hrs = [-3.1, -3.5, -4.0, -4.6, -4.2, -3.4];
+    let mut sleep_epochs = Vec::new();
+    for step in 0..32_usize {
+        let z_hr = z_hrs[step % z_hrs.len()];
+        let r_var = r_vars[step % r_vars.len()];
+        let feat = make_candidate_features(72.0 + z_hr * 2.0, z_hr, -0.08, r_var, None);
+        let out = eng.feed_epoch_features(ts, feat, false, 1.0, false);
+        ts += 15_000;
+        sleep_epochs.push(first_emitted_epoch(&out).clone());
+    }
+
+    assert_eq!(
+        eng.state(),
+        DetectorState::Confirmed,
+        "sustained -3 to -5 sigma drop with wrist-PPG R_var 0.8..1.2 must confirm sleep"
+    );
+    // Once settled into sleep (after initial transition epochs), P(SleepNREM) stays coherently high.
+    let settled = &sleep_epochs[4..];
+    assert!(
+        settled.iter().all(|ep| ep.p_sleep >= 0.70),
+        "P(SleepNREM) must stay coherently high (>= 0.70) without collapsing; min={:.4}",
+        settled
+            .iter()
+            .map(|ep| ep.p_sleep)
+            .fold(f64::INFINITY, f64::min)
     );
 }
