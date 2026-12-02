@@ -186,6 +186,7 @@ pub struct SleepEngine {
     candidate_dwell_sec: u32,
     candidate_hrv_valid_epochs: u32,
     candidate_arousal_streak: u32,
+    candidate_low_p_sleep_streak: u32,
     confirmed_arousal_streak: u32,
 
     post_sleep_wake_sec: u32,
@@ -247,6 +248,7 @@ impl SleepEngine {
             candidate_dwell_sec: 0,
             candidate_hrv_valid_epochs: 0,
             candidate_arousal_streak: 0,
+            candidate_low_p_sleep_streak: 0,
             confirmed_arousal_streak: 0,
             post_sleep_wake_sec: 0,
             sleeping_hr_anchor: None,
@@ -734,6 +736,7 @@ impl SleepEngine {
         self.candidate_dwell_sec = 15;
         self.candidate_hrv_valid_epochs = u32::from(hrv_valid);
         self.candidate_arousal_streak = 0;
+        self.candidate_low_p_sleep_streak = 0;
         self.pre_candidate_mu_hr = self.baseline.mu_hr();
         self.pre_candidate_sigma_hr = Some(self.baseline.sigma_hr());
         self.pre_candidate_ln_rmssd = self.baseline.mu_ln_rmssd();
@@ -759,13 +762,13 @@ impl SleepEngine {
         let p_sleep = probs[STATE_SLEEP_NREM];
 
         let arousal = p_active_wake > 0.50 || (features.z_hr > -0.5 && features.r_var_120s > 1.1);
-        if arousal {
-            self.candidate_arousal_streak += 1;
-        } else {
-            self.candidate_arousal_streak = 0;
-        }
+        advance_streak(&mut self.candidate_arousal_streak, arousal);
+        advance_streak(
+            &mut self.candidate_low_p_sleep_streak,
+            p_sleep < self.preset.reset_threshold,
+        );
 
-        if p_sleep < self.preset.reset_threshold || self.candidate_arousal_streak >= 2 {
+        if self.candidate_low_p_sleep_streak >= 2 || self.candidate_arousal_streak >= 2 {
             self.baseline.set_frozen(false);
             self.return_to_monitoring(
                 ts_ms,
@@ -774,6 +777,10 @@ impl SleepEngine {
                 "candidate reset by arousal or low p_sleep",
                 outputs,
             );
+            return;
+        }
+
+        if self.candidate_low_p_sleep_streak > 0 {
             return;
         }
 
@@ -882,5 +889,13 @@ impl SleepEngine {
             &mut outputs,
         );
         outputs
+    }
+}
+
+fn advance_streak(streak: &mut u32, active: bool) {
+    if active {
+        *streak += 1;
+    } else {
+        *streak = 0;
     }
 }

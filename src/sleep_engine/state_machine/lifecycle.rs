@@ -380,6 +380,7 @@ impl SleepEngine {
         self.candidate_dwell_sec = 0;
         self.candidate_hrv_valid_epochs = 0;
         self.candidate_arousal_streak = 0;
+        self.candidate_low_p_sleep_streak = 0;
     }
 
     pub(super) fn required_warmup_epochs(&self) -> u32 {

@@ -4586,3 +4586,276 @@ fn calm_wake_settling_post_workout_recovery_and_calibrated_settling_window_prese
         "Calibrated Settling Window must adapt reclining baseline near 61 bpm, got {last_settle_mu:.2}"
     );
 }
+
+fn make_candidate_features(
+    hr_bpm_60s: f64,
+    z_hr: f64,
+    hr_slope_4m: f64,
+    r_var_120s: f64,
+    hrv: Option<(f64, f64, f64)>,
+) -> bpmute::sleep_engine::EpochFeatures {
+    bpmute::sleep_engine::EpochFeatures {
+        hr_bpm_60s,
+        z_hr,
+        hr_slope_4m,
+        r_var_120s,
+        ln_rmssd_60s: hrv.map(|(ln_r, _, _)| ln_r),
+        delta_ln_rmssd_60s: hrv.map(|(_, d_ln, _)| d_ln),
+        rmssd_sdnn_120s: hrv.map(|(_, _, ratio)| ratio),
+    }
+}
+
+fn candidate_sleep_features() -> bpmute::sleep_engine::EpochFeatures {
+    make_candidate_features(58.0, -2.6, -0.25, 0.35, None)
+}
+
+fn candidate_sub_threshold_features() -> bpmute::sleep_engine::EpochFeatures {
+    make_candidate_features(66.5, -0.6, 0.0, 1.08, None)
+}
+
+fn first_emitted_epoch(out: &[EngineOutput]) -> &Epoch {
+    out.iter()
+        .find_map(|o| match o {
+            EngineOutput::EpochEmitted(ep) => Some(ep),
+            _ => None,
+        })
+        .expect("epoch emitted")
+}
+
+fn assert_candidate_reset_to_monitoring(out: &[EngineOutput], context: &str) {
+    assert!(
+        out.iter().any(|o| matches!(
+            o,
+            EngineOutput::StateChanged {
+                from: DetectorState::Candidate,
+                to: DetectorState::Monitoring,
+                ..
+            }
+        )),
+        "expected Candidate -> Monitoring transition ({context})"
+    );
+}
+
+fn setup_candidate_with_epochs(target_candidate_epochs: u32) -> (SleepEngine, i64) {
+    let mut eng = default_engine();
+    let mut ts = 15_000_i64;
+    feed_flat_features_series(&mut eng, &mut ts, 32, 68.0, 0.0, 0.0, 1.0);
+    assert_eq!(eng.state(), DetectorState::Monitoring);
+
+    let mut candidate_epochs = 0_u32;
+    for _ in 0..40 {
+        let out = eng.feed_epoch_features(ts, candidate_sleep_features(), false, 1.0, false);
+        ts += 15_000;
+        if eng.state() == DetectorState::Candidate {
+            candidate_epochs += 1;
+            if candidate_epochs == target_candidate_epochs {
+                break;
+            }
+        }
+        assert!(
+            !out.iter().any(|o| matches!(
+                o,
+                EngineOutput::StateChanged {
+                    to: DetectorState::Confirmed,
+                    ..
+                }
+            )),
+            "must not confirm before reaching {target_candidate_epochs} Candidate epochs"
+        );
+    }
+    assert_eq!(eng.state(), DetectorState::Candidate);
+    assert_eq!(candidate_epochs, target_candidate_epochs);
+    (eng, ts)
+}
+
+#[test]
+fn single_sub_threshold_epoch_pauses_candidate_dwell_without_reset_and_resumes_on_recovery() {
+    // Balanced BPM-only requires 300 s dwell (20 epochs at 15 s/epoch: 1 on Candidate entry + 19 steps).
+    let (mut eng, mut ts) = setup_candidate_with_epochs(19);
+
+    // Inject 1 transient sub-threshold epoch (P(SleepNREM) < 0.50, without 2-epoch arousal).
+    // Must pause dwell (+0 s -> still Candidate at 285 s, NOT Confirmed and NOT reset to Monitoring).
+    let dip_out =
+        eng.feed_epoch_features(ts, candidate_sub_threshold_features(), false, 1.0, false);
+    ts += 15_000;
+    let dip_ep = first_emitted_epoch(&dip_out);
+    assert!(
+        dip_ep.p_sleep < 0.50,
+        "precondition: transient dip must have P(SleepNREM) < 0.50, got {}",
+        dip_ep.p_sleep
+    );
+    assert_eq!(
+        eng.state(),
+        DetectorState::Candidate,
+        "single sub-threshold epoch at 285 s must pause dwell in Candidate rather than confirming or resetting"
+    );
+    assert!(
+        dip_ep.baseline_frozen,
+        "Quiet-Wake Baseline must remain frozen across single sub-threshold Candidate epoch"
+    );
+
+    // Next epoch recovers to P(SleepNREM) >= 0.50 -> resumes dwell from 285 s to 300 s -> Confirmed.
+    let rec_out = eng.feed_epoch_features(ts, candidate_sleep_features(), false, 1.0, false);
+    let rec_ep = first_emitted_epoch(&rec_out);
+    assert!(
+        rec_ep.p_sleep >= 0.50,
+        "precondition: recovery epoch must have P(SleepNREM) >= 0.50, got {}",
+        rec_ep.p_sleep
+    );
+    assert_eq!(
+        eng.state(),
+        DetectorState::Confirmed,
+        "recovery after single paused epoch must complete remaining 15 s dwell to Confirmed"
+    );
+}
+
+#[test]
+fn two_consecutive_sub_threshold_epochs_reset_candidate_and_unfreeze_baseline() {
+    let (mut eng, mut ts) = setup_candidate_with_epochs(5);
+
+    // Epoch 1 with P(SleepNREM) < 0.50 pauses in Candidate with baseline still frozen.
+    let dip1_out =
+        eng.feed_epoch_features(ts, candidate_sub_threshold_features(), false, 1.0, false);
+    ts += 15_000;
+    let dip1_ep = first_emitted_epoch(&dip1_out);
+    assert!(dip1_ep.p_sleep < 0.50);
+    assert_eq!(eng.state(), DetectorState::Candidate);
+    assert!(dip1_ep.baseline_frozen);
+
+    // Epoch 2 consecutive with P(SleepNREM) < 0.50 resets Candidate -> Monitoring and unfreezes baseline.
+    let dip2_out =
+        eng.feed_epoch_features(ts, candidate_sub_threshold_features(), false, 1.0, false);
+    ts += 15_000;
+    let dip2_ep = first_emitted_epoch(&dip2_out);
+    assert!(dip2_ep.p_sleep < 0.50);
+    assert_eq!(eng.state(), DetectorState::Monitoring);
+    assert!(
+        !dip2_ep.baseline_frozen,
+        "2-epoch sub-threshold Candidate reset must unfreeze Quiet-Wake Baseline"
+    );
+    assert_candidate_reset_to_monitoring(&dip2_out, "2-epoch sub-threshold reset");
+
+    // Subsequent calm wake in Monitoring re-anchors the unfrozen Quiet-Wake Baseline.
+    let wake_ep = feed_flat_features_series(&mut eng, &mut ts, 40, 70.0, 1.0, 0.0, 0.9);
+    let last_mu = wake_ep.last().expect("wake epoch").baseline_mu_hr;
+    assert!(
+        last_mu > 68.1,
+        "unfrozen Quiet-Wake Baseline must adapt after Candidate reset, got {last_mu:.2}"
+    );
+}
+
+#[test]
+fn non_consecutive_dips_preserve_candidate_and_desktop_activity_cancels_immediately() {
+    // 1. Two non-consecutive single dips (separated by recovery) must reset the streak
+    //    and preserve dwell progress without confirming early on paused epochs.
+    let (mut eng, mut ts) = setup_candidate_with_epochs(18); // 270 s dwell (needs 2 more sleep epochs)
+
+    // Dip #1 (+0 s -> still 270 s)
+    let d1 = eng.feed_epoch_features(ts, candidate_sub_threshold_features(), false, 1.0, false);
+    ts += 15_000;
+    assert!(first_emitted_epoch(&d1).p_sleep < 0.50);
+    assert_eq!(eng.state(), DetectorState::Candidate);
+
+    // Recover (+15 s -> 285 s, streak cleared to 0)
+    let r1 = eng.feed_epoch_features(ts, candidate_sleep_features(), false, 1.0, false);
+    ts += 15_000;
+    assert!(first_emitted_epoch(&r1).p_sleep >= 0.50);
+    assert_eq!(eng.state(), DetectorState::Candidate);
+
+    // Dip #2 (+0 s -> still 285 s, NOT reset because streak was cleared, and NOT Confirmed!)
+    let d2 = eng.feed_epoch_features(ts, candidate_sub_threshold_features(), false, 1.0, false);
+    ts += 15_000;
+    assert!(first_emitted_epoch(&d2).p_sleep < 0.50);
+    assert_eq!(eng.state(), DetectorState::Candidate);
+
+    // Final recovery (+15 s -> 300 s -> Confirmed)
+    let r2 = eng.feed_epoch_features(ts, candidate_sleep_features(), false, 1.0, false);
+    assert!(first_emitted_epoch(&r2).p_sleep >= 0.50);
+    assert_eq!(eng.state(), DetectorState::Confirmed);
+
+    // 2. DesktopActivity during Candidate (even after a sub-threshold pause epoch) cancels
+    //    immediately with zero epoch delay.
+    let (mut eng_desk, mut ts_desk) = setup_candidate_with_epochs(10);
+    let dip_out = eng_desk.feed_epoch_features(
+        ts_desk,
+        candidate_sub_threshold_features(),
+        false,
+        1.0,
+        false,
+    );
+    assert!(first_emitted_epoch(&dip_out).p_sleep < 0.50);
+    assert_eq!(eng_desk.state(), DetectorState::Candidate);
+
+    let act_out = eng_desk.handle_event(EngineEvent::DesktopActivity(DesktopActivity {
+        ts_ms: ts_desk + 1_000,
+        kind: DesktopActivityKind::UserInput,
+    }));
+    assert_eq!(
+        eng_desk.state(),
+        DetectorState::Monitoring,
+        "DesktopActivity must cancel Candidate immediately with zero epoch delay"
+    );
+    assert_candidate_reset_to_monitoring(&act_out, "DesktopActivity cancellation");
+
+    ts_desk += 15_000;
+    let post_act = feed_flat_features_series(&mut eng_desk, &mut ts_desk, 1, 70.0, 1.0, 0.0, 0.9);
+    assert!(
+        !post_act[0].baseline_frozen,
+        "DesktopActivity cancellation must unfreeze Quiet-Wake Baseline immediately"
+    );
+
+    // 3. In BPM+RR mode (180 s = 12 epochs), paused hrv_valid=false sub-threshold epochs must not
+    //    advance candidate_epochs or dilute hrv_frac below 0.80.
+    let mut eng_rr = default_engine();
+    let mut ts_rr = 15_000_i64;
+    let wake_rr = make_candidate_features(68.0, 0.0, 0.0, 1.0, Some((3.4, 0.0, 0.62)));
+    for _ in 0..32 {
+        eng_rr.feed_epoch_features(ts_rr, wake_rr.clone(), true, 1.0, false);
+        ts_rr += 15_000;
+    }
+    assert_eq!(eng_rr.state(), DetectorState::Monitoring);
+
+    let sleep_rr = make_candidate_features(58.0, -2.6, -0.25, 0.35, Some((3.8, 0.25, 1.10)));
+    for _ in 0..20 {
+        eng_rr.feed_epoch_features(ts_rr, sleep_rr.clone(), true, 1.0, false);
+        ts_rr += 15_000;
+        if eng_rr.state() == DetectorState::Candidate {
+            break;
+        }
+    }
+    assert_eq!(eng_rr.state(), DetectorState::Candidate);
+
+    // Interleave 4 non-consecutive hrv_valid=false dips across 11 valid BPM+RR epochs:
+    // if paused dips counted into candidate_epochs, hrv_frac would drop to 12/16 = 0.75 < 0.80
+    // (raising required dwell to 300 s). Instead, the 12th sleep epoch must confirm at 180 s.
+    for _ in 0..4 {
+        let dip = eng_rr.feed_epoch_features(
+            ts_rr,
+            candidate_sub_threshold_features(),
+            false,
+            1.0,
+            false,
+        );
+        ts_rr += 15_000;
+        assert!(first_emitted_epoch(&dip).p_sleep < 0.50);
+        assert_eq!(eng_rr.state(), DetectorState::Candidate);
+
+        for _ in 0..2 {
+            eng_rr.feed_epoch_features(ts_rr, sleep_rr.clone(), true, 1.0, false);
+            ts_rr += 15_000;
+            assert_eq!(eng_rr.state(), DetectorState::Candidate);
+        }
+    }
+    // 1 + 4*2 = 9 valid BPM+RR epochs so far; feed 2 more (11 total = 165 s), then the 12th (180 s).
+    for _ in 0..2 {
+        eng_rr.feed_epoch_features(ts_rr, sleep_rr.clone(), true, 1.0, false);
+        ts_rr += 15_000;
+        assert_eq!(eng_rr.state(), DetectorState::Candidate);
+    }
+    eng_rr.feed_epoch_features(ts_rr, sleep_rr, true, 1.0, false);
+    assert_eq!(
+        eng_rr.state(),
+        DetectorState::Confirmed,
+        "paused hrv_valid=false dips must not dilute BPM+RR hrv_frac or shift required dwell to 300 s"
+    );
+}
