@@ -267,7 +267,10 @@ impl SleepEngine {
             GraceResult::Cancelled => {
                 if self.state == DetectorState::Confirmed {
                     self.grace_cancel_count = self.grace_cancel_count.saturating_add(1);
-                    self.apply_false_positive_cooldown(ts_ms, outputs);
+                    let cooldown_until_ms = ts_ms.saturating_add(CANCEL_COOLDOWN_MS);
+                    self.baseline.on_cancel_cooldown_start(cooldown_until_ms);
+                    self.hmm.reset();
+                    self.record_false_positive_cooldown(ts_ms, cooldown_until_ms, outputs);
                     self.return_to_monitoring(
                         ts_ms,
                         true,
@@ -313,7 +316,9 @@ impl SleepEngine {
                     DetectorState::Confirmed | DetectorState::Sleeping
                 ) {
                     self.rapid_wake_fp_count = self.rapid_wake_fp_count.saturating_add(1);
-                    self.apply_false_positive_cooldown(ts_ms, outputs);
+                    let cooldown_until_ms = ts_ms.saturating_add(CANCEL_COOLDOWN_MS);
+                    self.baseline.on_rapid_wake_cooldown_start();
+                    self.record_false_positive_cooldown(ts_ms, cooldown_until_ms, outputs);
                     self.clear_sleeping_accumulators();
                     self.return_to_monitoring(
                         ts_ms,
@@ -348,18 +353,13 @@ impl SleepEngine {
         self.transition_to(ts_ms, DetectorState::Monitoring, p_sleep, reason, outputs);
     }
 
-    pub(super) fn apply_false_positive_cooldown(
+    pub(super) fn record_false_positive_cooldown(
         &mut self,
         ts_ms: i64,
+        cooldown_until_ms: i64,
         outputs: &mut Vec<EngineOutput>,
     ) {
-        self.suppress_candidate_until_ms = Some(ts_ms.saturating_add(CANCEL_COOLDOWN_MS));
-        self.baseline.on_cancel_cooldown_start(
-            ts_ms,
-            self.last_hr_bpm_60s,
-            self.last_local_mad,
-            self.last_ln_rmssd,
-        );
+        self.suppress_candidate_until_ms = Some(cooldown_until_ms);
         let counted = !std::mem::replace(&mut self.fp_recorded_this_session, true);
         if counted {
             self.fp_count = self.fp_count.saturating_add(1);

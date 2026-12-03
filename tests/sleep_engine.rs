@@ -5122,3 +5122,337 @@ fn sustained_sleep_drop_with_wrist_ppg_rvar_oscillations_confirms_without_collap
             .fold(f64::INFINITY, f64::min)
     );
 }
+
+fn feed_cooldown_1hz_and_assert_suppressed<F>(
+    eng: &mut SleepEngine,
+    start_sec: i64,
+    end_sec: i64,
+    bpm_fn: F,
+    context: &str,
+) -> Vec<Epoch>
+where
+    F: Fn(i64) -> f64,
+{
+    let mut epochs = Vec::new();
+    for sec in start_sec..=end_sec {
+        let bpm = bpm_fn(sec);
+        let out = eng.handle_event(EngineEvent::HrPacket(HrPacket {
+            ts_ms: sec * 1000,
+            bpm,
+            rr_ms: vec![60_000.0 / bpm + 14.0 * (sec as f64 * 1.5).sin()],
+            contact_status: ContactStatus::Contact,
+        }));
+        assert!(
+            !out.iter().any(|o| matches!(
+                o,
+                EngineOutput::StateChanged {
+                    to: DetectorState::Candidate | DetectorState::Confirmed,
+                    ..
+                }
+            )),
+            "{context}"
+        );
+        for o in out {
+            if let EngineOutput::EpochEmitted(ep) = o {
+                epochs.push(ep);
+            }
+        }
+    }
+    epochs
+}
+
+#[test]
+fn post_trigger_rapid_wake_preserves_pre_sleep_baseline_and_reconfirms_after_cooldown() {
+    let mut eng = SleepEngine::new(EngineConfig {
+        detection: DetectionConfig::default(),
+        priors: calibrated_priors_for_guard(CalibrationMaturity::Calibrated, 70.0, 60.0, 2.0),
+        wearable_floor: WearableFloor::default(),
+    });
+    eng.handle_event(EngineEvent::StreamState(StreamState {
+        ts_ms: 0,
+        status: StreamStatus::Streaming,
+    }));
+
+    // Warmup + calm wake at 70.0 bpm (Calibrated Warmup = 20 epochs = 300 s, run to 480 s).
+    let _ = push_calm_wake(&mut eng, 1, 480, 70.0, true);
+    assert_eq!(eng.state(), DetectorState::Monitoring);
+
+    // Fall asleep down to 56.0 bpm -> Confirmed -> Expired -> Sleeping.
+    let (_, conf_sec) = push_sleep_until_state(
+        &mut eng,
+        481,
+        1400,
+        70.0,
+        56.0,
+        true,
+        DetectorState::Confirmed,
+    );
+    assert_eq!(eng.state(), DetectorState::Confirmed);
+    let _ = push_sleep(&mut eng, conf_sec + 1, conf_sec + 30, 56.0, 56.0, true);
+    eng.handle_event(EngineEvent::GraceOutcome(GraceOutcome {
+        ts_ms: (conf_sec + 30) * 1000,
+        outcome: GraceResult::Expired,
+    }));
+    assert_eq!(eng.state(), DetectorState::Sleeping);
+
+    // Stay in Sleeping at ~56.0 bpm so last_hr_bpm_60s is deep sleeping HR (~56.0 bpm).
+    let _ = push_sleep(&mut eng, conf_sec + 31, conf_sec + 180, 56.0, 56.0, true);
+
+    // Trigger PostTriggerRapidWake within the 15-minute Rapid Wake Window.
+    let rapid_wake_sec = conf_sec + 181;
+    let rapid_out = eng.handle_event(EngineEvent::GraceOutcome(GraceOutcome {
+        ts_ms: rapid_wake_sec * 1000,
+        outcome: GraceResult::PostTriggerRapidWake,
+    }));
+    assert_eq!(eng.state(), DetectorState::Monitoring);
+    assert!(
+        rapid_out
+            .iter()
+            .any(|o| matches!(o, EngineOutput::FalsePositiveRecorded { counted: true, .. }))
+    );
+
+    // Brief waking arousal around 61.5 bpm (inside mu_sleep + 2.0 = 62.0 sleep band) then
+    // remaining cooldown at calm/low HR: must NOT wipe or seed baseline to ~56.0 bpm, must
+    // unfreeze baseline when P(SleepNREM) < 0.30, and must suppress Candidate for full 15 min.
+    let cd_end_sec = rapid_wake_sec + 885;
+    let cd_epochs = feed_cooldown_1hz_and_assert_suppressed(
+        &mut eng,
+        rapid_wake_sec + 1,
+        cd_end_sec,
+        |sec| {
+            let base = if sec <= rapid_wake_sec + 300 {
+                61.5
+            } else {
+                58.0
+            };
+            base + 2.4 * (sec as f64 * 0.19).sin()
+        },
+        "15-min rapid-wake cooldown must suppress Candidate/Confirmed before 900 s",
+    );
+
+    assert!(
+        cd_epochs.iter().all(|ep| ep.baseline_mu_hr >= 68.0),
+        "PostTriggerRapidWake must retain pre-sleep ~70 bpm Quiet-Wake Baseline instead of pinning sleeping HR; min={:.2}",
+        cd_epochs
+            .iter()
+            .map(|ep| ep.baseline_mu_hr)
+            .fold(f64::INFINITY, f64::min)
+    );
+    assert!(
+        cd_epochs.iter().any(|ep| !ep.baseline_frozen),
+        "PostTriggerRapidWake must unfreeze Quiet-Wake Baseline when P(SleepNREM) < 0.30"
+    );
+
+    // Once the 15-min cooldown expires, subsequent sleep at 56.0 bpm must re-confirm reliably.
+    let (_, conf2_sec) = push_sleep_until_state(
+        &mut eng,
+        cd_end_sec + 1,
+        cd_end_sec + 900,
+        58.0,
+        56.0,
+        true,
+        DetectorState::Confirmed,
+    );
+    assert_eq!(
+        eng.state(),
+        DetectorState::Confirmed,
+        "post-cooldown sleep must reliably re-confirm when pre-sleep baseline is preserved"
+    );
+    let _ = push_sleep(&mut eng, conf2_sec + 1, conf2_sec + 30, 56.0, 56.0, true);
+    let genuine_sleep_ts = (conf2_sec + 30) * 1000;
+    eng.handle_event(EngineEvent::GraceOutcome(GraceOutcome {
+        ts_ms: genuine_sleep_ts,
+        outcome: GraceResult::Expired,
+    }));
+    assert_eq!(eng.state(), DetectorState::Sleeping);
+
+    let end_out = eng.force_close_session((conf2_sec + 60) * 1000, SessionEndReason::StreamEnded);
+    let summary = extract_session_ended(&end_out);
+    assert_eq!(summary.rapid_wake_fp_count, 1);
+    assert_eq!(summary.fp_count, 1);
+    assert_eq!(summary.grace_cancel_count, 0);
+    assert_eq!(summary.sleeping_ts_ms, Some(genuine_sleep_ts));
+    assert!(
+        summary
+            .pre_candidate_mu_hr
+            .is_some_and(|mu| (68.0..=72.0).contains(&mu)),
+        "expected preserved pre_candidate_mu_hr near 70 bpm, got {:?}",
+        summary.pre_candidate_mu_hr
+    );
+}
+
+#[test]
+fn grace_cancelled_clears_inflated_baseline_and_reanchors_after_brief_movement() {
+    // 1) Clearing stale inflated baseline without pinning a low last_hr_bpm_60s seed:
+    //    Inflated Warmup at 75.0 bpm -> false Confirmed around 59.5 bpm -> Cancelled.
+    //    Even if the first ~45 s of post-cancel HrPackets still linger near 60 bpm while waking
+    //    up before settling at 72.0 bpm (72.0 > 1.15 * 60.2 = 69.2), baseline must NOT pin
+    //    the 59.5 bpm seed and trap 72.0 bpm as a >15% spike.
+    let mut eng_calm = SleepEngine::new(EngineConfig {
+        detection: DetectionConfig::default(),
+        priors: CalibrationPriors {
+            maturity: CalibrationMaturity::ColdStart,
+            mu_sleep: Some(56.0),
+            ..CalibrationPriors::cold_start()
+        },
+        wearable_floor: WearableFloor::default(),
+    });
+    eng_calm.handle_event(EngineEvent::StreamState(StreamState {
+        ts_ms: 0,
+        status: StreamStatus::Streaming,
+    }));
+    let _ = push_calm_wake(&mut eng_calm, 1, 520, 75.0, true);
+    let (_, conf1_sec) = push_sleep_until_state(
+        &mut eng_calm,
+        521,
+        1400,
+        75.0,
+        59.5,
+        true,
+        DetectorState::Confirmed,
+    );
+    let _ = push_sleep(
+        &mut eng_calm,
+        conf1_sec + 1,
+        conf1_sec + 45,
+        59.5,
+        59.5,
+        true,
+    );
+    let cancel1_sec = conf1_sec + 46;
+    let cancel1_out = eng_calm.handle_event(EngineEvent::GraceOutcome(GraceOutcome {
+        ts_ms: cancel1_sec * 1000,
+        outcome: GraceResult::Cancelled,
+    }));
+    assert_eq!(eng_calm.state(), DetectorState::Monitoring);
+    assert!(
+        cancel1_out
+            .iter()
+            .any(|o| matches!(o, EngineOutput::FalsePositiveRecorded { counted: true, .. }))
+    );
+
+    let post_cancel_eps = feed_cooldown_1hz_and_assert_suppressed(
+        &mut eng_calm,
+        cancel1_sec + 1,
+        cancel1_sec + 885,
+        |sec| {
+            let base = if sec <= cancel1_sec + 45 { 60.0 } else { 72.0 };
+            base + 0.35 * (sec as f64 * 0.4).sin()
+        },
+        "15-min cancel cooldown must suppress Candidate/Confirmed",
+    );
+    let last_calm_ep = post_cancel_eps.last().expect("post-cancel epoch");
+    assert!(
+        (70.5..=73.5).contains(&last_calm_ep.baseline_mu_hr),
+        "Cancelled calm wake must rebuild baseline near 72.0 bpm without getting trapped at low seed; got {:.2}",
+        last_calm_ep.baseline_mu_hr
+    );
+    assert!(
+        !last_calm_ep.baseline_frozen,
+        "Cancelled calm wake must keep Quiet-Wake Baseline unfrozen"
+    );
+
+    // Sleep-band epochs (57.0 bpm <= mu_sleep + 2.0 = 58.0) on flat slope must still be excluded.
+    let ts_sb = (cancel1_sec + 886) * 1000;
+    let sb_feat = make_candidate_features(57.0, -0.5, 0.0, 0.85, None);
+    let sb_out = eng_calm.feed_epoch_features(ts_sb, sb_feat, false, 1.0, false);
+    let sb_mu = first_emitted_epoch(&sb_out).baseline_mu_hr;
+    assert!(
+        (70.5..=73.5).contains(&sb_mu),
+        "sleep-band epoch during/after cancel cooldown must remain excluded, got {sb_mu:.2}"
+    );
+
+    // 2) Brief post-cancel movement followed by calm wake during the 15-min cooldown:
+    //    Inflated Warmup at 75.0 bpm -> false Confirmed around 62.0 bpm -> Cancelled.
+    //    User moves briefly for 4.5 min around 84.0 bpm, then sits calmly at 68.0 bpm for 10.5 min.
+    //    Quiet-Wake Baseline must exclude spikes/rising edges and re-anchor near 68.0 bpm rather
+    //    than getting trapped at the 84.0 bpm movement peak, then confirm subsequent sleep at 56.0.
+    let mut eng_move = SleepEngine::new(EngineConfig {
+        detection: DetectionConfig::default(),
+        priors: calibrated_priors_for_guard(CalibrationMaturity::Learning, 70.0, 58.0, 2.0),
+        wearable_floor: WearableFloor::default(),
+    });
+    eng_move.handle_event(EngineEvent::StreamState(StreamState {
+        ts_ms: 0,
+        status: StreamStatus::Streaming,
+    }));
+    let _ = push_calm_wake(&mut eng_move, 1, 520, 75.0, true);
+    let (_, conf2_sec) = push_sleep_until_state(
+        &mut eng_move,
+        521,
+        1400,
+        75.0,
+        62.0,
+        true,
+        DetectorState::Confirmed,
+    );
+    let _ = push_sleep(
+        &mut eng_move,
+        conf2_sec + 1,
+        conf2_sec + 30,
+        62.0,
+        62.0,
+        true,
+    );
+    let cancel2_sec = conf2_sec + 31;
+    eng_move.handle_event(EngineEvent::GraceOutcome(GraceOutcome {
+        ts_ms: cancel2_sec * 1000,
+        outcome: GraceResult::Cancelled,
+    }));
+    assert_eq!(eng_move.state(), DetectorState::Monitoring);
+
+    let move_end_sec = cancel2_sec + 270;
+    let cd2_end_sec = cancel2_sec + 885;
+    let move_cd_eps = feed_cooldown_1hz_and_assert_suppressed(
+        &mut eng_move,
+        cancel2_sec + 1,
+        cd2_end_sec,
+        |sec| {
+            if sec <= move_end_sec {
+                84.0 + 2.0 * (sec as f64 * 0.25).sin()
+            } else {
+                68.0 + 2.2 * (sec as f64 * 0.13).sin()
+            }
+        },
+        "15-min cancel cooldown must suppress Candidate/Confirmed during movement + recovery",
+    );
+    let last_move_ep = move_cd_eps.last().expect("post-movement cooldown epoch");
+    assert!(
+        (66.5..=70.0).contains(&last_move_ep.baseline_mu_hr),
+        "calm wake following brief post-cancel movement must re-anchor near 68.0 bpm, got {:.2}",
+        last_move_ep.baseline_mu_hr
+    );
+    assert!(
+        !last_move_ep.baseline_frozen,
+        "calm wake following brief post-cancel movement must leave baseline unfrozen"
+    );
+
+    // After cooldown expires, genuine sleep onset at 56.0 bpm confirms reliably with pre_candidate_mu_hr ~ 68.0.
+    let (_, conf3_sec) = push_sleep_until_state(
+        &mut eng_move,
+        cd2_end_sec + 1,
+        cd2_end_sec + 1200,
+        68.0,
+        56.0,
+        true,
+        DetectorState::Confirmed,
+    );
+    assert_eq!(
+        eng_move.state(),
+        DetectorState::Confirmed,
+        "post-cooldown sleep must confirm cleanly after Cancelled re-anchoring"
+    );
+    let end_out =
+        eng_move.force_close_session((conf3_sec + 30) * 1000, SessionEndReason::StreamEnded);
+    let summary = extract_session_ended(&end_out);
+    assert_eq!(summary.grace_cancel_count, 1);
+    assert_eq!(summary.fp_count, 1);
+    assert_eq!(summary.rapid_wake_fp_count, 0);
+    assert!(
+        summary
+            .pre_candidate_mu_hr
+            .is_some_and(|mu| (66.5..=70.0).contains(&mu)),
+        "expected re-anchored pre_candidate_mu_hr near 68 bpm, got {:?}",
+        summary.pre_candidate_mu_hr
+    );
+}

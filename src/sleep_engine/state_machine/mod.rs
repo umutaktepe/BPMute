@@ -1,6 +1,6 @@
 //! Deterministic outer sleep-onset state machine and `Monitoring Session` lifecycle.
 
-use crate::sleep_engine::baseline::QuietWakeBaseline;
+use crate::sleep_engine::baseline::{PostWarmupOutcome, QuietWakeBaseline};
 use crate::sleep_engine::hmm::{HmmFilter, STATE_ACTIVE_WAKE, STATE_QUIET_WAKE, STATE_SLEEP_NREM};
 use crate::sleep_engine::ppg::{
     MIN_EPOCH_COVERAGE, PpgPipeline, RawEpochMetrics, SIGMA_MIN_BPM, normalize_features,
@@ -603,14 +603,15 @@ impl SleepEngine {
                     let settling_active = self.settling_until_ms.is_some_and(|until| ts_ms < until);
                     if settling_active {
                         self.baseline.update_settling(raw_ref);
-                    } else {
-                        self.baseline.update_post_warmup(
-                            raw_ref,
-                            p_sleep,
-                            false,
-                            &self.config.priors,
-                            self.anomalous,
-                        );
+                    } else if self.baseline.update_post_warmup(
+                        raw_ref,
+                        p_sleep,
+                        false,
+                        &self.config.priors,
+                        self.anomalous,
+                    ) == PostWarmupOutcome::ResetHmm
+                    {
+                        self.hmm.reset();
                     }
                     if self.stabilization_remaining_epochs > 0 {
                         self.stabilization_remaining_epochs -= 1;
