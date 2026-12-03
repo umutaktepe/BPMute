@@ -1,6 +1,6 @@
 //! Deterministic outer sleep-onset state machine and `Monitoring Session` lifecycle.
 
-use crate::sleep_engine::baseline::{PostWarmupOutcome, QuietWakeBaseline};
+use crate::sleep_engine::baseline::QuietWakeBaseline;
 use crate::sleep_engine::hmm::{HmmFilter, STATE_ACTIVE_WAKE, STATE_QUIET_WAKE, STATE_SLEEP_NREM};
 use crate::sleep_engine::ppg::{
     MIN_EPOCH_COVERAGE, PpgPipeline, RawEpochMetrics, SIGMA_MIN_BPM, normalize_features,
@@ -21,6 +21,7 @@ const IMPLICIT_INVALID_GAP_MS: i64 = 15_000;
 const SHORT_GAP_MAX_MS: i64 = 120_000; // <= 2 min
 const MEDIUM_GAP_MAX_MS: i64 = 900_000; // 2-15 min
 const MEDIUM_GAP_STABILIZATION_EPOCHS: u32 = 8; // 2 min
+const POST_ACTIVE_WAKE_STABILIZATION_EPOCHS: u32 = 8; // 2 min post-ActiveWake stabilization
 const CANCEL_COOLDOWN_MS: i64 = 900_000; // 15 min
 const POST_SLEEP_WAKE_SPLIT_SEC: u32 = 1200; // 20 min
 const POST_SLEEP_ACTIVE_WAKE_THRESHOLD: f64 = 0.50;
@@ -603,15 +604,23 @@ impl SleepEngine {
                     let settling_active = self.settling_until_ms.is_some_and(|until| ts_ms < until);
                     if settling_active {
                         self.baseline.update_settling(raw_ref);
-                    } else if self.baseline.update_post_warmup(
-                        raw_ref,
-                        p_sleep,
-                        false,
-                        &self.config.priors,
-                        self.anomalous,
-                    ) == PostWarmupOutcome::ResetHmm
-                    {
-                        self.hmm.reset();
+                    } else {
+                        let outcome = self.baseline.update_post_warmup(
+                            raw_ref,
+                            probs[STATE_ACTIVE_WAKE],
+                            p_sleep,
+                            false,
+                            &self.config.priors,
+                            self.anomalous,
+                        );
+                        if outcome.reset_hmm {
+                            self.hmm.reset();
+                        }
+                        if outcome.arm_stabilization {
+                            self.stabilization_remaining_epochs = self
+                                .stabilization_remaining_epochs
+                                .max(POST_ACTIVE_WAKE_STABILIZATION_EPOCHS);
+                        }
                     }
                     if self.stabilization_remaining_epochs > 0 {
                         self.stabilization_remaining_epochs -= 1;

@@ -5456,3 +5456,252 @@ fn grace_cancelled_clears_inflated_baseline_and_reanchors_after_brief_movement()
         summary.pre_candidate_mu_hr
     );
 }
+
+#[test]
+fn mid_session_animated_watching_resists_upward_baseline_drift_and_avoids_fp() {
+    let mut eng = SleepEngine::new(EngineConfig {
+        detection: DetectionConfig::default(),
+        priors: calibrated_priors_for_guard(CalibrationMaturity::ColdStart, 69.0, 62.0, 2.0),
+        wearable_floor: WearableFloor::default(),
+    });
+    // Ensure ColdStart with only mu_sleep (or pure ColdStart) resists 18 min animated watching.
+    eng.update_calibration(
+        CalibrationPriors {
+            maturity: CalibrationMaturity::ColdStart,
+            mu_sleep: Some(62.0),
+            ..CalibrationPriors::cold_start()
+        },
+        WearableFloor::default(),
+    );
+
+    // 1. Warmup + initial calm wake (600 s at ~69.0 bpm).
+    // 2. 18 min (601..=1680 s) mildly elevated animated watching (~75.5 bpm, < +15% of 69.0 = 79.35).
+    // 3. Brief settling dip back to calm wake (1681..=1860 s at 65.5 bpm, then 1861..=2220 s at 69.0 bpm).
+    let out = replay_1hz_bpm_stream(&mut eng, 2220, |sec| {
+        let base = if sec <= 600 {
+            69.0
+        } else if sec <= 1680 {
+            75.5
+        } else if sec <= 1860 {
+            65.5
+        } else {
+            69.0
+        };
+        base + 1.8 * (sec as f64 * 0.23).sin() + 0.6 * (sec as f64 * 0.51).cos()
+    });
+
+    assert!(
+        !out.iter().any(|o| matches!(
+            o,
+            EngineOutput::StateChanged {
+                to: DetectorState::Confirmed,
+                ..
+            }
+        )),
+        "18 min animated watching followed by calm-wake settling must not produce Confirmed FP"
+    );
+
+    let post_watching_mu = out
+        .iter()
+        .filter_map(|o| match o {
+            EngineOutput::EpochEmitted(ep) if ep.ts_ms == 1_680_000 => Some(ep.baseline_mu_hr),
+            _ => None,
+        })
+        .next()
+        .expect("epoch at end of animated watching");
+    assert!(
+        post_watching_mu <= 71.0,
+        "18 min mildly elevated animated watching must not flush calm 69 bpm epochs and inflate mu_hr; got {post_watching_mu:.2}"
+    );
+}
+
+#[test]
+fn monitoring_post_activity_recovery_purges_elevated_epochs_above_sleep_band() {
+    // 1. Elevated Warmup/Monitoring baseline (74.0 bpm vs calibrated wake 69.0, mu_sleep 60.0),
+    //    even after an earlier Candidate reset, must detect a sustained Monitoring ActiveWake
+    //    burst (88 bpm) and purge elevated epochs back down toward calm wake (~69.0 bpm).
+    let mut eng = SleepEngine::new(EngineConfig {
+        detection: DetectionConfig::default(),
+        priors: calibrated_priors_for_guard(CalibrationMaturity::Learning, 69.0, 60.0, 2.0),
+        wearable_floor: WearableFloor::default(),
+    });
+    eng.handle_event(EngineEvent::StreamState(StreamState {
+        ts_ms: 0,
+        status: StreamStatus::Streaming,
+    }));
+
+    let mut ts = 15_000_i64;
+    feed_flat_features_series(&mut eng, &mut ts, 32, 74.0, 0.0, 0.0, 1.0);
+    assert_eq!(eng.state(), DetectorState::Monitoring);
+
+    // Trigger a brief Candidate entry and reset so candidate_seen is true before the burst.
+    let dip = make_candidate_features(67.0, -3.5, -0.20, 0.40, None);
+    eng.feed_epoch_features(ts, dip, false, 1.0, false);
+    ts += 15_000;
+    assert_eq!(eng.state(), DetectorState::Candidate);
+    for _ in 0..2 {
+        eng.feed_epoch_features(ts, candidate_sub_threshold_features(), false, 1.0, false);
+        ts += 15_000;
+    }
+    assert_eq!(eng.state(), DetectorState::Monitoring);
+
+    // Sustained ActiveWake burst (90 s = 6 epochs at 88 bpm, positive slope, high MAD) in Monitoring.
+    let burst = make_candidate_features(88.0, 7.0, 2.5, 1.6, None);
+    for _ in 0..6 {
+        let out = eng.feed_epoch_features(ts, burst.clone(), false, 1.0, false);
+        ts += 15_000;
+        let ep = first_emitted_epoch(&out);
+        assert!(ep.p_active_wake >= 0.50, "burst must enter ActiveWake");
+    }
+
+    // Waking recovery descent back to calm wake (69.0 bpm, waking local_mad_120s ~ 2.0 -> r_var ~ 1.0),
+    // still well above sleep band (60.0 + 2.0 = 62.0).
+    let mut last_mu = 74.0;
+    for step in 0..16 {
+        let hr = (76.0 - 0.5 * step as f64).max(69.0);
+        let feat = make_candidate_features(hr, (hr - 74.0) / 2.0, -1.2, 1.1, None);
+        let out = eng.feed_epoch_features(ts, feat, false, 1.0, false);
+        ts += 15_000;
+        last_mu = first_emitted_epoch(&out).baseline_mu_hr;
+    }
+    // Calm wake settling at 69.0 bpm for 2 min.
+    let calm_eps = feed_flat_features_series(&mut eng, &mut ts, 8, 69.0, 0.0, 0.0, 1.0);
+    last_mu = calm_eps.last().map_or(last_mu, |ep| ep.baseline_mu_hr);
+    assert!(
+        last_mu <= 70.5,
+        "Monitoring post-activity recovery after ActiveWake burst must purge elevated 74 bpm epochs down toward 69 bpm; got {last_mu:.2}"
+    );
+}
+
+#[test]
+fn monitoring_post_activity_recovery_never_chases_into_sleep_band_or_n1_descent() {
+    for (label, priors) in [
+        (
+            "cold_start_with_seed",
+            CalibrationPriors {
+                maturity: CalibrationMaturity::ColdStart,
+                mu_sleep: Some(61.0),
+                ..CalibrationPriors::cold_start()
+            },
+        ),
+        ("pure_cold_start", CalibrationPriors::cold_start()),
+    ] {
+        let mut eng = SleepEngine::new(EngineConfig {
+            detection: DetectionConfig::default(),
+            priors,
+            wearable_floor: WearableFloor::default(),
+        });
+        let out = replay_1hz_bpm_stream(&mut eng, 2400, |sec| {
+            if sec <= 600 {
+                // Warmup + calm wake at 68.0 bpm
+                68.0 + 1.8 * (sec as f64 * 0.13).sin()
+            } else if sec <= 750 {
+                // Sustained ActiveWake burst in Monitoring (86.0 bpm for 2.5 min)
+                86.0 + 2.2 * (sec as f64 * 0.25).sin()
+            } else if sec <= 1050 {
+                // Return to calm wake 68.0 bpm
+                let frac = ((sec - 750) as f64 / 90.0).min(1.0);
+                86.0 - 18.0 * frac + 1.8 * (sec as f64 * 0.17).sin()
+            } else {
+                // Genuine N1 -> N2 sleep descent 68.0 -> 58.0 bpm
+                let mins = (sec - 1050) as f64 / 60.0;
+                (68.0 - 0.8 * mins).max(58.0) + 0.35 * (sec as f64 * 0.4).sin()
+            }
+        });
+
+        let min_mu = out
+            .iter()
+            .filter_map(|o| match o {
+                EngineOutput::EpochEmitted(ep) if ep.ts_ms >= 600_000 => Some(ep.baseline_mu_hr),
+                _ => None,
+            })
+            .fold(f64::INFINITY, f64::min);
+        assert!(
+            min_mu >= 65.5,
+            "{label}: bounded Monitoring recovery must never chase N1 sleep descent downward; min baseline_mu_hr={min_mu:.2}"
+        );
+        assert!(
+            out.iter().any(|o| matches!(
+                o,
+                EngineOutput::StateChanged {
+                    to: DetectorState::Confirmed,
+                    ..
+                }
+            )),
+            "{label}: genuine N1->N2 sleep after Monitoring ActiveWake burst must still confirm"
+        );
+    }
+}
+
+#[test]
+fn post_active_wake_stabilization_blocks_acute_vagal_rebound_but_allows_post_spike_sleep() {
+    // 1. Acute vagal rebound dip immediately after a sustained ActiveWake surge subsides
+    //    must be blocked from entering Candidate for ~2 min (8 epochs).
+    let mut eng = default_engine();
+    let mut ts = 15_000_i64;
+    feed_flat_features_series(&mut eng, &mut ts, 32, 68.0, 0.0, 0.0, 1.0);
+    assert_eq!(eng.state(), DetectorState::Monitoring);
+
+    let burst = make_candidate_features(88.0, 10.0, 2.5, 1.6, None);
+    for _ in 0..6 {
+        let out = eng.feed_epoch_features(ts, burst.clone(), false, 1.0, false);
+        ts += 15_000;
+        assert!(first_emitted_epoch(&out).p_active_wake >= 0.50);
+    }
+
+    // Surge subsides; acute vagal rebound dip yields high p_sleep immediately.
+    // First 6 epochs (90 s < 2 min) must stay in Monitoring rather than entering Candidate.
+    let rebound = make_candidate_features(61.0, -3.5, -0.20, 0.40, None);
+    for step in 0..6 {
+        let out = eng.feed_epoch_features(ts, rebound.clone(), false, 1.0, false);
+        ts += 15_000;
+        let ep = first_emitted_epoch(&out);
+        if step >= 1 {
+            assert!(
+                ep.p_sleep >= 0.85,
+                "precondition: acute rebound epoch {step} has p_sleep >= 0.85, got {}",
+                ep.p_sleep
+            );
+        }
+        assert_eq!(
+            eng.state(),
+            DetectorState::Monitoring,
+            "post-ActiveWake stabilization must block Candidate entry during first ~2 min (step={step})"
+        );
+    }
+
+    // 2. EveningActiveSpikeThenSleep (1 Hz trace with immediate post-spike N1->N2 descent)
+    //    still confirms cleanly within normal latency bounds.
+    let mut eng_sleep = default_engine();
+    let out_sleep = replay_1hz_bpm_stream(&mut eng_sleep, 2100, |sec| {
+        if sec <= 600 {
+            68.0 + 1.6 * (sec as f64 * 0.13).sin()
+        } else if sec <= 780 {
+            86.0 + 2.0 * (sec as f64 * 0.25).sin()
+        } else if sec <= 900 {
+            // 2-min transition from 86 back to 68
+            let frac = (sec - 780) as f64 / 120.0;
+            86.0 - 18.0 * frac + 1.4 * (sec as f64 * 0.19).sin()
+        } else {
+            // Immediate N1 -> N2 sleep onset starting at sec 901
+            let mins = (sec - 900) as f64 / 60.0;
+            (68.0 - 1.2 * mins).max(58.0) + 0.35 * (sec as f64 * 0.4).sin()
+        }
+    });
+    let confirmed_ts = out_sleep
+        .iter()
+        .find_map(|o| match o {
+            EngineOutput::StateChanged {
+                ts_ms,
+                to: DetectorState::Confirmed,
+                ..
+            } => Some(*ts_ms),
+            _ => None,
+        })
+        .expect("immediate post-spike sleep onset must confirm");
+    let latency_min = (confirmed_ts - 900_000) as f64 / 60_000.0;
+    assert!(
+        latency_min <= 14.0,
+        "post-ActiveWake stabilization must keep post-spike sleep latency bounded (<= 14 min); got {latency_min:.2} min"
+    );
+}

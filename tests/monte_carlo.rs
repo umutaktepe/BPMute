@@ -45,6 +45,7 @@ enum WakeArchetype {
     BriefDrowsyDips,
     ActiveDeskSpikes,
     FirmwareSmoothedMotionless,
+    AnimatedWatchingThenRecovery,
 }
 
 #[derive(Debug, Serialize)]
@@ -533,6 +534,24 @@ fn build_wake_stages(rng: &mut ChaCha8Rng, arch: WakeArchetype) -> (Vec<StageKin
         WakeArchetype::FirmwareSmoothedMotionless => vec![StageKind::FirmwareSmoothedQuietWake {
             duration_sec: rng.gen_range(4500..=7200),
         }],
+        WakeArchetype::AnimatedWatchingThenRecovery => vec![
+            StageKind::QuietWake { duration_sec: 600 },
+            StageKind::AnimatedWatching {
+                duration_sec: rng.gen_range(900..=1200),
+                elevation_bpm: rng.gen_range(5.0_f64..=8.5_f64),
+            },
+            StageKind::ActiveWakeSpike {
+                duration_sec: rng.gen_range(120..=240),
+                elevation_bpm: rng.gen_range(16.0_f64..=24.0_f64),
+            },
+            StageKind::DrowsyDip {
+                duration_sec: rng.gen_range(120..=210),
+                dip_bpm: rng.gen_range(3.5_f64..=5.5_f64),
+            },
+            StageKind::QuietWake {
+                duration_sec: rng.gen_range(1200..=1800),
+            },
+        ],
     };
     let total_sec = stages.iter().map(StageKind::duration_sec).sum();
     (stages, total_sec)
@@ -649,6 +668,10 @@ fn tier2_seeded_monte_carlo_sweep() {
         (
             WakeArchetype::FirmwareSmoothedMotionless,
             "FirmwareSmoothedMotionless",
+        ),
+        (
+            WakeArchetype::AnimatedWatchingThenRecovery,
+            "AnimatedWatchingThenRecovery",
         ),
     ];
 

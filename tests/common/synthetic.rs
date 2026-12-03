@@ -52,6 +52,10 @@ pub enum StageKind {
     QuietWake {
         duration_sec: i64,
     },
+    AnimatedWatching {
+        duration_sec: i64,
+        elevation_bpm: f64,
+    },
     ActiveWakeSpike {
         duration_sec: i64,
         elevation_bpm: f64,
@@ -90,6 +94,7 @@ impl StageKind {
     pub fn duration_sec(&self) -> i64 {
         match *self {
             Self::QuietWake { duration_sec }
+            | Self::AnimatedWatching { duration_sec, .. }
             | Self::ActiveWakeSpike { duration_sec, .. }
             | Self::PostWorkoutCooldown { duration_sec, .. }
             | Self::DrowsyDip { duration_sec, .. }
@@ -160,6 +165,17 @@ pub fn generate_paired_trace(seed: u64, phenotype: Phenotype, stages: &[StageKin
                         phenotype.wake_rmssd_ms,
                         1.85 * phenotype.wake_rmssd_ms,
                         "quiet_wake",
+                    )
+                }
+                StageKind::AnimatedWatching { elevation_bpm, .. } => {
+                    let drift = 1.6 * (sec as f64 * 0.019).sin();
+                    (
+                        phenotype.quiet_wake_hr + elevation_bpm + drift,
+                        0.87,
+                        1.15,
+                        phenotype.wake_rmssd_ms * 0.90,
+                        1.95 * phenotype.wake_rmssd_ms,
+                        "animated_watching",
                     )
                 }
                 StageKind::ActiveWakeSpike { elevation_bpm, .. } => (
