@@ -4491,6 +4491,197 @@ fn calibrated_sleep_band_guard_blocks_learning_and_calibrated_but_bypasses_anoma
 }
 
 #[test]
+fn cold_start_day1_seed_and_early_sessions_sleep_band_guard_behavior() {
+    let assert_sleep_band_blocks =
+        |priors: CalibrationPriors, test_hr: f64, z_hr: f64, ctx: &str| {
+            let mut eng = SleepEngine::new(EngineConfig {
+                detection: DetectionConfig::default(),
+                priors,
+                wearable_floor: WearableFloor::default(),
+            });
+            let mut ts = 15_000_i64;
+            feed_flat_features_series(&mut eng, &mut ts, 32, 64.0, 0.0, 0.0, 1.0);
+            assert_eq!(eng.state(), DetectorState::Monitoring);
+            assert!(!eng.is_session_anomalous());
+
+            let blocked =
+                feed_flat_features_series(&mut eng, &mut ts, 48, test_hr, z_hr, 0.05, 1.65);
+            assert_eq!(blocked.len(), 48);
+            for ep in blocked {
+                assert!(
+                    ep.p_sleep < 0.30,
+                    "{ctx}: test precondition requires P(SleepNREM) < 0.30, got {}",
+                    ep.p_sleep
+                );
+                assert!(
+                    (ep.baseline_mu_hr - 64.0).abs() < 1e-6,
+                    "{ctx} must block {test_hr} bpm (baseline_mu_hr={:.2})",
+                    ep.baseline_mu_hr
+                );
+            }
+        };
+
+    // 1. Cold Start with Day-1 seed (mu_sleep=Some(60.0), calibrated_wake_hr=None):
+    //    Warmup at 64.0 bpm (sigma_hr=2.0) sets current_mu_hr=64.0 -> ceiling min(62.0, 64.0 - 4.0) = 60.0.
+    //    Flat/positive-slope epoch at 59.5 bpm (z_HR=-2.25 >= -2.5, P(SleepNREM) < 0.30) must be blocked.
+    assert_sleep_band_blocks(
+        CalibrationPriors {
+            maturity: CalibrationMaturity::ColdStart,
+            mu_sleep: Some(60.0),
+            ..CalibrationPriors::cold_start()
+        },
+        59.5,
+        -2.25,
+        "Cold Start Day-1 seed mu_sleep guard",
+    );
+
+    // 2. Cold Start with 1-2 valid sessions (mu_wake=Some(68.0), mu_sleep=Some(60.0), wake_median=None):
+    //    ceiling = min(62.0, 68.0 - 4.0) = 62.0; flat epoch at 60.5 bpm (z_HR=-1.75) must be blocked.
+    assert_sleep_band_blocks(
+        CalibrationPriors {
+            maturity: CalibrationMaturity::ColdStart,
+            mu_wake: Some(68.0),
+            sigma_wake: Some(2.0),
+            mu_sleep: Some(60.0),
+            delta_hr_onset: Some(-8.0),
+            ..CalibrationPriors::cold_start()
+        },
+        60.5,
+        -1.75,
+        "Cold Start 1-2 session mu_sleep guard",
+    );
+
+    // 3. Overly high Day-1 seed ceiling safety (calibrated_wake_hr=None, mu_sleep=Some(62.0)):
+    //    raw_ceiling = 64.0 would trap calm waking adaptation, but capping at current_mu_hr - 2*sigma = 60.0
+    //    allows calm waking HR at 60.5 bpm (z_HR=-1.75) to re-anchor Quiet-Wake Baseline.
+    let high_seed_priors = CalibrationPriors {
+        maturity: CalibrationMaturity::ColdStart,
+        mu_sleep: Some(62.0),
+        ..CalibrationPriors::cold_start()
+    };
+    let mut eng_high_seed = SleepEngine::new(EngineConfig {
+        detection: DetectionConfig::default(),
+        priors: high_seed_priors,
+        wearable_floor: WearableFloor::default(),
+    });
+    let mut ts = 15_000_i64;
+    feed_flat_features_series(&mut eng_high_seed, &mut ts, 32, 64.0, 0.0, 0.0, 1.0);
+    let reanchored =
+        feed_flat_features_series(&mut eng_high_seed, &mut ts, 48, 60.5, -1.75, 0.0, 1.0);
+    let last_reanchored_mu = reanchored.last().expect("reanchored epoch").baseline_mu_hr;
+    assert!(
+        (last_reanchored_mu - 60.5).abs() < 1e-6,
+        "overly high Day-1 seed must cap sleep_band_ceiling at current_mu_hr - 2*sigma_hr (60.0), got {last_reanchored_mu:.2}"
+    );
+
+    // 4. Overly high Day-1 seed via real 1 Hz EngineEvent::HrPacket stream (Warmup 72 -> calm wake 68.5,
+    //    with overly high Day-1 seed mu_sleep=69.0): baseline must adapt near 68.5 without FP.
+    let mut eng_stream = SleepEngine::new(EngineConfig {
+        detection: DetectionConfig::default(),
+        priors: CalibrationPriors {
+            maturity: CalibrationMaturity::ColdStart,
+            mu_sleep: Some(69.0),
+            ..CalibrationPriors::cold_start()
+        },
+        wearable_floor: WearableFloor::default(),
+    });
+    let stream_out = replay_1hz_bpm_stream(&mut eng_stream, 1600, |sec| {
+        let base = if sec <= 500 {
+            72.0
+        } else if sec <= 740 {
+            72.0 - 3.5 * (sec - 500) as f64 / 240.0
+        } else {
+            68.5
+        };
+        base + 2.8 * (sec as f64 * 0.23).sin() + 1.0 * (sec as f64 * 0.51).cos()
+    });
+    assert!(
+        !stream_out.iter().any(|o| matches!(
+            o,
+            EngineOutput::StateChanged {
+                to: DetectorState::Confirmed,
+                ..
+            }
+        )),
+        "calm-wake 72 -> 68.5 bpm with overly high Day-1 seed must produce zero false positives"
+    );
+    let final_stream_mu = stream_out
+        .iter()
+        .rev()
+        .find_map(|o| match o {
+            EngineOutput::EpochEmitted(ep) => Some(ep.baseline_mu_hr),
+            _ => None,
+        })
+        .expect("final stream epoch");
+    assert!(
+        (67.0..=70.0).contains(&final_stream_mu),
+        "calm-wake 72 -> 68.5 bpm with overly high Day-1 seed must re-anchor near 68.5 bpm, got {final_stream_mu:.2}"
+    );
+
+    // 5. Cold Start with mu_sleep = None preserves existing -2.5 sigma flat-reanchor protection:
+    //    60.5 bpm (z=-1.75) adapts, while 55.0 bpm (z=-2.75 relative to 60.5) is rejected.
+    let mut eng_unseeded = default_engine();
+    let mut ts = 15_000_i64;
+    feed_flat_features_series(&mut eng_unseeded, &mut ts, 32, 64.0, 0.0, 0.0, 1.0);
+    let adapted_unseeded =
+        feed_flat_features_series(&mut eng_unseeded, &mut ts, 48, 60.5, -1.75, 0.0, 1.0);
+    let unseeded_mu = adapted_unseeded
+        .last()
+        .expect("unseeded epoch")
+        .baseline_mu_hr;
+    assert!(
+        (unseeded_mu - 60.5).abs() < 1e-6,
+        "unseeded Cold Start must adapt to 60.5 bpm (z=-1.75), got {unseeded_mu:.2}"
+    );
+    let blocked_unseeded =
+        feed_flat_features_series(&mut eng_unseeded, &mut ts, 48, 55.0, -2.75, 0.0, 1.65);
+    for ep in blocked_unseeded {
+        assert!(
+            (ep.baseline_mu_hr - 60.5).abs() < 1e-6,
+            "unseeded Cold Start must block z=-2.75 (< -2.5) at 55.0 bpm, got {:.2}",
+            ep.baseline_mu_hr
+        );
+    }
+
+    // 6. Anomalous Session bypasses mu_sleep guard across all Calibration Maturity tiers.
+    for (label, maturity, warmup_epochs) in [
+        ("cold_start", CalibrationMaturity::ColdStart, 32_usize),
+        ("learning", CalibrationMaturity::Learning, 32_usize),
+        ("calibrated", CalibrationMaturity::Calibrated, 20_usize),
+    ] {
+        let mut eng_anom = SleepEngine::new(EngineConfig {
+            detection: DetectionConfig::default(),
+            priors: calibrated_priors_for_guard(maturity, 76.0, 60.0, 2.0),
+            wearable_floor: WearableFloor::default(),
+        });
+        let mut ts = 15_000_i64;
+        feed_flat_features_series(&mut eng_anom, &mut ts, warmup_epochs, 63.0, 0.0, 0.0, 1.0);
+        assert_eq!(eng_anom.state(), DetectorState::Monitoring);
+        assert!(
+            eng_anom.is_session_anomalous(),
+            "{label} session at 63 vs 76 bpm must mark session anomalous"
+        );
+
+        let adapted = feed_flat_features_series(&mut eng_anom, &mut ts, 48, 60.5, -1.25, 0.0, 1.0);
+        let last_mu = adapted.last().expect("adapted epoch").baseline_mu_hr;
+        assert!(
+            (last_mu - 60.5).abs() < 1e-6,
+            "{label} Anomalous Session must bypass mu_sleep guard and adapt to 60.5 bpm, got {last_mu:.2}"
+        );
+
+        let rejected =
+            feed_flat_features_series(&mut eng_anom, &mut ts, 48, 54.0, -3.25, 0.0, 1.65);
+        for ep in rejected {
+            assert!(
+                (ep.baseline_mu_hr - 60.5).abs() < 1e-6,
+                "{label} Anomalous Session must still enforce z_HR < -2.5 guard, got {:.2}",
+                ep.baseline_mu_hr
+            );
+        }
+    }
+}
+
+#[test]
 fn calm_wake_settling_post_workout_recovery_and_calibrated_settling_window_preserved() {
     let last_baseline_mu = |out: &[EngineOutput]| -> f64 {
         out.iter()

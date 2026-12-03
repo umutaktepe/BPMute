@@ -3,7 +3,7 @@
 use std::collections::VecDeque;
 
 use crate::sleep_engine::ppg::{RawEpochMetrics, SIGMA_MIN_BPM, quantile};
-use crate::sleep_engine::types::{CalibrationMaturity, CalibrationPriors};
+use crate::sleep_engine::types::CalibrationPriors;
 
 const MAX_BASELINE_EPOCHS: usize = 72; // 18 min at 15 s cadence
 const MAX_BASELINE_AGE_MS: i64 = 900_000; // 15 min trailing calm-wake window
@@ -238,19 +238,14 @@ impl QuietWakeBaseline {
         {
             return true;
         }
-        if anomalous
-            || !matches!(
-                priors.maturity,
-                CalibrationMaturity::Learning | CalibrationMaturity::Calibrated
-            )
-        {
+        if anomalous {
             return false;
         }
         let Some(mu_sleep) = priors.mu_sleep else {
             return false;
         };
         let raw_ceiling = mu_sleep + SLEEP_BAND_MARGIN_BPM;
-        let sleep_band_ceiling = match calibrated_wake_hr {
+        let sleep_band_ceiling = match calibrated_wake_hr.or(self.mu_hr) {
             Some(wake_hr) => raw_ceiling.min(wake_hr - 2.0 * sigma),
             None => raw_ceiling,
         };
