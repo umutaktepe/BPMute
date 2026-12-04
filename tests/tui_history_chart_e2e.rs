@@ -1298,3 +1298,331 @@ fn test_mouse_history_chart_click_drag_scrub_gap_and_compact_inspect() {
         "Compact 60x18 inspect mode must render '@ HH:MM:SS' readout:\n{compact_out}"
     );
 }
+
+#[test]
+fn test_history_chart_derives_revert_markers_and_cleared_onset_trigger_from_epochs() {
+    let start_dt = chrono::Local
+        .with_ymd_and_hms(2026, 1, 12, 23, 0, 0)
+        .single()
+        .unwrap();
+    let start_ts = start_dt.timestamp_millis();
+    let end_ts = start_ts + 100 * 60_000; // 100 minutes (23:00..00:40)
+
+    // Sequence:
+    // - 0..10m: Warmup
+    // - 10..20m: Monitoring
+    // - 20..25m: Candidate
+    // - 25..30m: Confirmed (first onset)
+    // - 30m: Monitoring (Confirmed -> Monitoring = cancelled Grace Period [C])
+    // - 30..50m: Monitoring
+    // - 50..55m: Candidate
+    // - 55..60m: Confirmed (second onset)
+    // - 60..70m: Sleeping (trigger)
+    // - 70m: Monitoring (Sleeping -> Monitoring = Rapid Wake revert [R])
+    // - 70..100m: Monitoring (closed awake -> onset_confirmed_ts_ms & sleeping_ts_ms cleared!)
+    let cancel_ts = start_ts + 30 * 60_000;
+    let first_onset_ts = start_ts + 25 * 60_000;
+    let second_onset_ts = start_ts + 55 * 60_000;
+    let trigger_ts = start_ts + 60 * 60_000;
+    let rapid_wake_ts = start_ts + 70 * 60_000;
+
+    let mut entry = make_history_session(
+        "sess-retro-reverts",
+        "Polar H10",
+        start_ts,
+        end_ts,
+        SessionStatus::Closed,
+        0,
+    );
+    entry.onset_confirmed_ts_ms = None;
+    entry.sleeping_ts_ms = None;
+    entry.warmup_mu_hr = Some(70.0);
+    entry.sleep_mu_hr = None;
+    entry.fp_count = 1;
+
+    let epochs: Vec<Epoch> = (0..=100)
+        .map(|min| {
+            let ts = start_ts + min * 60_000;
+            let state = if min < 10 {
+                DetectorState::Warmup
+            } else if min < 20 {
+                DetectorState::Monitoring
+            } else if min < 25 {
+                DetectorState::Candidate
+            } else if min < 30 {
+                DetectorState::Confirmed
+            } else if min < 50 {
+                DetectorState::Monitoring
+            } else if min < 55 {
+                DetectorState::Candidate
+            } else if min < 60 {
+                DetectorState::Confirmed
+            } else if min < 70 {
+                DetectorState::Sleeping
+            } else {
+                DetectorState::Monitoring
+            };
+            let hr = match state {
+                DetectorState::Confirmed | DetectorState::Sleeping => 56.0,
+                _ => 68.0,
+            };
+            let p_sleep = match state {
+                DetectorState::Candidate | DetectorState::Confirmed | DetectorState::Sleeping => {
+                    0.9
+                }
+                _ => 0.1,
+            };
+            let mut ep = make_test_epoch(1, ts, hr, p_sleep, 70.0);
+            ep.state = state;
+            ep
+        })
+        .collect();
+    entry.epochs_count = epochs.len() as u32;
+
+    let mut detail = make_session_detail(&entry, epochs);
+    detail.session.grace_cancel_count = 1;
+    detail.session.rapid_wake_fp_count = 1;
+
+    let mut app = TuiApp::new(false, false, false);
+    app.daemon_connected = true;
+    app.active_tab = Tab::History;
+    app.history_sessions = vec![entry];
+    app.selected_session_idx = 0;
+    app.selected_session_detail = Some(detail);
+
+    // 1. Wide 110x24 viewport shows Events: summary with [O], [T], [C], [R] and chart markers/legend
+    let mut wide_term = Terminal::new(TestBackend::new(110, 24)).unwrap();
+    wide_term
+        .draw(|f| app.render(f.area(), f.buffer_mut()))
+        .unwrap();
+    let wide_buf = wide_term.backend().buffer();
+    let wide_out = buffer_to_string(wide_buf);
+
+    assert!(
+        wide_out.contains(&format!("[O] {}", format_hhmm(first_onset_ts)))
+            && wide_out.contains(&format!("[O] {}", format_hhmm(second_onset_ts))),
+        "Cleared [O] onsets across both cycles must be derived from persisted Epochs:\n{wide_out}"
+    );
+    assert!(
+        wide_out.contains(&format!("[T] {}", format_hhmm(trigger_ts))),
+        "Cleared [T] trigger must be derived from persisted Epochs:\n{wide_out}"
+    );
+    assert!(
+        wide_out.contains(&format!("[C] {}", format_hhmm(cancel_ts))),
+        "Confirmed -> Monitoring revert [C] must appear in Events: summary:\n{wide_out}"
+    );
+    assert!(
+        wide_out.contains(&format!("[R] {}", format_hhmm(rapid_wake_ts))),
+        "Sleeping -> Monitoring revert [R] must appear in Events: summary:\n{wide_out}"
+    );
+    assert!(
+        wide_out.contains("[C] Cancel") && wide_out.contains("[R] Rapid Wake"),
+        "Wide chart legend must include [C] Cancel and [R] Rapid Wake:\n{wide_out}"
+    );
+
+    let (_, top_row) = find_text_coords(wide_buf, "72bpm").expect("top HR label");
+    let (_, bot_row) = find_text_coords(wide_buf, "54bpm").expect("bottom HR label");
+    let (c_tag_x, _) =
+        find_text_coords_in_row(wide_buf, top_row - 1, "[C]").expect("[C] marker tag above plot");
+    let (r_tag_x, _) =
+        find_text_coords_in_row(wide_buf, top_row - 1, "[R]").expect("[R] marker tag above plot");
+    assert_eq!(wide_buf[(c_tag_x + 1, top_row)].symbol(), "C");
+    assert_eq!(wide_buf[(r_tag_x + 1, top_row)].symbol(), "R");
+    for y in (top_row + 1)..=bot_row {
+        assert_eq!(wide_buf[(c_tag_x + 1, y)].symbol(), "|");
+        assert_eq!(wide_buf[(r_tag_x + 1, y)].symbol(), "|");
+    }
+
+    // 2. Standard 80x24 viewport renders all derived Events: timestamps without truncation
+    let mut std_term = Terminal::new(TestBackend::new(80, 24)).unwrap();
+    std_term
+        .draw(|f| app.render(f.area(), f.buffer_mut()))
+        .unwrap();
+    let std_out = buffer_to_string(std_term.backend().buffer());
+    assert!(
+        std_out.contains(&format!("[C] {}", format_hhmm(cancel_ts)))
+            && std_out.contains(&format!("[R] {}", format_hhmm(rapid_wake_ts)))
+            && std_out.contains(&format!("[O] {}", format_hhmm(first_onset_ts)))
+            && std_out.contains(&format!("[O] {}", format_hhmm(second_onset_ts)))
+            && std_out.contains(&format!("[T] {}", format_hhmm(trigger_ts))),
+        "80x24 detail header must render all derived timestamps without truncation:\n{std_out}"
+    );
+}
+
+fn format_hhmm(ts_ms: i64) -> String {
+    chrono::Local
+        .timestamp_millis_opt(ts_ms)
+        .single()
+        .unwrap()
+        .format("%H:%M")
+        .to_string()
+}
+
+#[test]
+fn test_history_chart_revert_markers_non_overlapping_ascii_and_no_color() {
+    let start_dt = chrono::Local
+        .with_ymd_and_hms(2026, 1, 13, 23, 0, 0)
+        .single()
+        .unwrap();
+    let start_ts = start_dt.timestamp_millis();
+    let end_ts = start_ts + 8 * 3_600_000; // 8-hour session so close events share columns
+
+    // Place [O] at 23:30 and [C] at 23:31 (same column), [T] at 01:00 and [R] at 01:02 (same column), [M] at 03:00
+    let cancel_ts = start_ts + 31 * 60_000;
+    let onset_ts = start_ts + 30 * 60_000;
+    let trigger_ts = start_ts + 120 * 60_000;
+    let rapid_wake_ts = start_ts + 122 * 60_000;
+    let manual_ts = start_ts + 240 * 60_000;
+
+    let mut entry = make_history_session(
+        "sess-overlap",
+        "Polar H10",
+        start_ts,
+        end_ts,
+        SessionStatus::Closed,
+        0,
+    );
+    entry.warmup_mu_hr = Some(70.0);
+    entry.sleep_mu_hr = Some(56.0);
+    entry.onset_confirmed_ts_ms = Some(onset_ts);
+    entry.sleeping_ts_ms = Some(trigger_ts);
+    entry.feedback = Some(SessionFeedbackRecord {
+        id: "fb-overlap".into(),
+        session_id: "sess-overlap".into(),
+        verdict: None,
+        manual_onset_ts_ms: Some(manual_ts),
+        manual_avg_sleep_hr: None,
+        notes: None,
+        updated_at_ms: end_ts + 1_000,
+    });
+
+    // Build epochs spanning the transitions at exact 1m steps around the events
+    let epochs: Vec<Epoch> = (0..=480)
+        .step_by(5)
+        .flat_map(|min| {
+            let mut list = vec![min];
+            if min == 30 {
+                list.push(31);
+            } else if min == 120 {
+                list.push(122);
+            }
+            list
+        })
+        .map(|min| {
+            let ts = start_ts + min * 60_000;
+            let state = if min < 15 {
+                DetectorState::Warmup
+            } else if min == 30 {
+                DetectorState::Confirmed
+            } else if min == 31 {
+                DetectorState::Monitoring
+            } else if min == 115 {
+                DetectorState::Candidate
+            } else if (116..120).contains(&min) {
+                DetectorState::Confirmed
+            } else if (120..122).contains(&min) {
+                DetectorState::Sleeping
+            } else {
+                DetectorState::Monitoring
+            };
+            let mut ep = make_test_epoch(1, ts, 64.0, 0.3, 70.0);
+            ep.state = state;
+            ep
+        })
+        .collect();
+    entry.epochs_count = epochs.len() as u32;
+    let detail = make_session_detail(&entry, epochs);
+
+    let setup_app = |ascii: bool, no_color: bool| {
+        let mut app = TuiApp::new(false, ascii, no_color);
+        app.daemon_connected = true;
+        app.active_tab = Tab::History;
+        app.history_sessions = vec![entry.clone()];
+        app.selected_session_idx = 0;
+        app.selected_session_detail = Some(detail.clone());
+        app
+    };
+
+    // 1. Unicode mode: [O], [T], [M] markers & columns remain uncorrupted, [C] and [R] placed cleanly nearby
+    let mut app_uni = setup_app(false, false);
+    let mut term = Terminal::new(TestBackend::new(110, 24)).unwrap();
+    term.draw(|f| app_uni.render(f.area(), f.buffer_mut()))
+        .unwrap();
+    let buf_uni = term.backend().buffer();
+    let out_uni = buffer_to_string(buf_uni);
+    assert!(
+        out_uni.contains(&format!("[C] {}", format_hhmm(cancel_ts)))
+            && out_uni.contains(&format!("[R] {}", format_hhmm(rapid_wake_ts))),
+        "Header must show [C] and [R] timestamps:\n{out_uni}"
+    );
+    let (_, top_row) = find_text_coords(buf_uni, "72bpm").expect("top HR label");
+    let (_, bot_row) = find_text_coords(buf_uni, "54bpm").expect("bottom HR label");
+    let (o_tag_x, _) = find_text_coords_in_row(buf_uni, top_row - 1, "[O]")
+        .expect("[O] must not be overwritten by [C]");
+    let (t_tag_x, _) = find_text_coords_in_row(buf_uni, top_row - 1, "[T]")
+        .expect("[T] must not be overwritten by [R]");
+    let (m_tag_x, _) =
+        find_text_coords_in_row(buf_uni, top_row - 1, "[M]").expect("[M] must remain intact");
+    assert!(
+        find_text_coords_in_row(buf_uni, top_row - 1, "[C]").is_some()
+            && find_text_coords_in_row(buf_uni, top_row - 1, "[R]").is_some(),
+        "[C] and [R] tags must be placed in adjacent non-overlapping slots:\n{out_uni}"
+    );
+    assert_eq!(buf_uni[(o_tag_x + 1, top_row)].symbol(), "▼");
+    assert_eq!(buf_uni[(t_tag_x + 1, top_row)].symbol(), "T");
+    assert_eq!(buf_uni[(m_tag_x + 1, top_row)].symbol(), "M");
+    for y in (top_row + 1)..=bot_row {
+        assert_eq!(buf_uni[(o_tag_x + 1, y)].symbol(), "|");
+        assert_eq!(buf_uni[(t_tag_x + 1, y)].symbol(), "|");
+        assert_eq!(buf_uni[(m_tag_x + 1, y)].symbol(), "|");
+    }
+
+    // 2. --ascii mode across 110x24, 80x24, and 60x18 renders strictly 7-bit ASCII without marker corruption
+    let mut app_ascii = setup_app(true, false);
+    for (w, h) in [(110, 24), (80, 24), (60, 18)] {
+        let mut t = Terminal::new(TestBackend::new(w, h)).unwrap();
+        t.draw(|f| app_ascii.render(f.area(), f.buffer_mut()))
+            .unwrap();
+        let buf = t.backend().buffer();
+        let out = buffer_to_string(buf);
+        assert!(
+            out.is_ascii(),
+            "--ascii History chart ({w}x{h}) with revert markers must be 7-bit ASCII:\n{out}"
+        );
+        if w >= 80 {
+            let (_, tr) = find_text_coords(buf, "72bpm").unwrap();
+            let (ox, _) = find_text_coords_in_row(buf, tr - 1, "[O]").unwrap();
+            let (tx, _) = find_text_coords_in_row(buf, tr - 1, "[T]").unwrap();
+            assert_eq!(buf[(ox + 1, tr)].symbol(), "O");
+            assert_eq!(buf[(tx + 1, tr)].symbol(), "T");
+            assert!(
+                find_text_coords_in_row(buf, tr - 1, "[C]").is_some()
+                    && find_text_coords_in_row(buf, tr - 1, "[R]").is_some(),
+                "--ascii {w}x{h} must show [C] and [R] non-overlapping tags:\n{out}"
+            );
+        } else {
+            assert!(
+                out.contains("[O]")
+                    && out.contains("[T]")
+                    && out.contains("[M]")
+                    && out.contains("[C]")
+                    && out.contains("[R]"),
+                "--ascii 60x18 legend must keep [O][T][M][C][R] visible without clipping:\n{out}"
+            );
+        }
+    }
+
+    // 3. NO_COLOR mode preserves Color::Reset fg/bg everywhere
+    let mut app_nc = setup_app(false, true);
+    let mut nc_term = Terminal::new(TestBackend::new(80, 24)).unwrap();
+    nc_term
+        .draw(|f| app_nc.render(f.area(), f.buffer_mut()))
+        .unwrap();
+    let nc_buf = nc_term.backend().buffer();
+    for y in 0..nc_buf.area.height {
+        for x in 0..nc_buf.area.width {
+            assert_eq!(nc_buf[(x, y)].fg, Color::Reset);
+            assert_eq!(nc_buf[(x, y)].bg, Color::Reset);
+        }
+    }
+}

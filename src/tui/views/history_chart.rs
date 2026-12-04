@@ -1,7 +1,9 @@
+use std::collections::HashSet;
+
 use chrono::{Local, TimeZone};
 use ratatui::buffer::Buffer;
 use ratatui::layout::Rect;
-use ratatui::style::Modifier;
+use ratatui::style::{Modifier, Style};
 use ratatui::text::{Line, Span};
 
 use super::super::app::TuiApp;
@@ -12,6 +14,7 @@ use super::super::trace::{
     render_hr_y_labels, render_local_clock_x_axis, render_trace_series,
     render_vertical_time_gridlines, time_to_column,
 };
+use super::history::DerivedSessionEvents;
 use crate::sleep_engine::Epoch;
 use crate::storage::{SessionFullDetail, SessionListEntry, SessionStatus};
 
@@ -21,6 +24,7 @@ pub(super) fn render_epoch_chart(
     app: &TuiApp,
     entry: &SessionListEntry,
     detail_opt: Option<&SessionFullDetail>,
+    events: &DerivedSessionEvents,
     area: Rect,
     buf: &mut Buffer,
     hit_map: &mut HitMap,
@@ -166,44 +170,82 @@ pub(super) fn render_epoch_chart(
     ];
     render_trace_series(plot_area, buf, t_start, t_end, &series, app.theme.ascii);
 
-    // Topmost layer: [O], [T], [M] vertical event markers aligned with the trace coordinate system
+    // Topmost layer: [O], [T], [M] primary markers followed by derived [C], [R] revert markers
     let onset_char = if app.theme.ascii { 'O' } else { '▼' };
-    let markers = [
-        (
-            entry.onset_confirmed_ts_ms,
-            "[O]",
-            onset_char,
-            app.theme.warning(),
-        ),
-        (entry.sleeping_ts_ms, "[T]", 'T', app.theme.danger()),
-        (
-            detail
-                .feedback
-                .as_ref()
-                .and_then(|fb| fb.manual_onset_ts_ms),
-            "[M]",
-            'M',
-            app.theme.success(),
-        ),
-    ];
+    let primary_markers = events
+        .onset_ts_ms
+        .iter()
+        .map(|&ts| (ts, "[O]", onset_char, app.theme.warning()))
+        .chain(
+            events
+                .trigger_ts_ms
+                .iter()
+                .map(|&ts| (ts, "[T]", 'T', app.theme.danger())),
+        )
+        .chain(
+            events
+                .manual_onset_ts_ms
+                .into_iter()
+                .map(|ts| (ts, "[M]", 'M', app.theme.success())),
+        );
 
-    for (ts_opt, tag, top_char, style) in markers {
-        if let Some(ts) = ts_opt
-            && ts >= t_start
-            && ts <= t_end
-        {
+    let mut occupied_cols: HashSet<u16> = HashSet::new();
+    let mut occupied_tag_ranges: Vec<(u16, u16)> = Vec::new();
+
+    for (ts, tag, top_char, style) in primary_markers {
+        if ts >= t_start && ts <= t_end {
             let offset = time_to_column(ts, t_start, t_end, chart_w, app.theme.ascii);
             let marker_x = chart_x + offset;
-            let tag_x = marker_x
-                .saturating_sub(1)
-                .min(area.right().saturating_sub(tag.len() as u16));
+            let tag_w = tag.len() as u16;
+            let max_tag_x = area.right().saturating_sub(tag_w);
+            let preferred_x = marker_x.saturating_sub(1).min(max_tag_x);
+            let tag_x = if occupied_tag_ranges.is_empty() {
+                preferred_x
+            } else {
+                find_non_overlapping_tag_x(
+                    preferred_x,
+                    tag_w,
+                    area.x,
+                    max_tag_x,
+                    &occupied_tag_ranges,
+                )
+                .unwrap_or(preferred_x)
+            };
             buf.set_string(tag_x, area.y, tag, style);
-            for row_y in chart_y..chart_y + chart_h {
-                if let Some(c) = buf.cell_mut((marker_x, row_y)) {
-                    c.set_char(if row_y == chart_y { top_char } else { '|' })
-                        .set_style(style);
-                }
-            }
+            occupied_tag_ranges.push((tag_x, tag_x + tag_w));
+            occupied_cols.insert(marker_x);
+            draw_vertical_marker_column(buf, marker_x, chart_y, chart_h, top_char, style);
+        }
+    }
+
+    let revert_markers = events
+        .grace_cancel_ts_ms
+        .iter()
+        .map(|&ts| (ts, "[C]", 'C', app.theme.primary()))
+        .chain(
+            events
+                .rapid_wake_ts_ms
+                .iter()
+                .map(|&ts| (ts, "[R]", 'R', app.theme.alert_strip(false))),
+        );
+
+    for (ts, tag, top_char, style) in revert_markers {
+        if ts < t_start || ts > t_end {
+            continue;
+        }
+        let offset = time_to_column(ts, t_start, t_end, chart_w, app.theme.ascii);
+        let marker_x = chart_x + offset;
+        if occupied_cols.insert(marker_x) {
+            draw_vertical_marker_column(buf, marker_x, chart_y, chart_h, top_char, style);
+        }
+        let tag_w = tag.len() as u16;
+        let max_tag_x = area.right().saturating_sub(tag_w);
+        let preferred_x = marker_x.saturating_sub(1).min(max_tag_x);
+        if let Some(tag_x) =
+            find_non_overlapping_tag_x(preferred_x, tag_w, area.x, max_tag_x, &occupied_tag_ranges)
+        {
+            buf.set_string(tag_x, area.y, tag, style);
+            occupied_tag_ranges.push((tag_x, tag_x + tag_w));
         }
     }
 
@@ -256,7 +298,7 @@ pub(super) fn render_epoch_chart(
                 area.width.saturating_sub(2),
             )
         } else {
-            build_legend_line(app, entry, area.width, sleep_ref_style)
+            build_legend_line(app, entry, events, area.width, sleep_ref_style)
         };
         buf.set_line(area.x + 1, legend_y, &line, area.width.saturating_sub(2));
     }
@@ -264,49 +306,253 @@ pub(super) fn render_epoch_chart(
     chart_w
 }
 
+fn draw_vertical_marker_column(
+    buf: &mut Buffer,
+    marker_x: u16,
+    chart_y: u16,
+    chart_h: u16,
+    top_char: char,
+    style: Style,
+) {
+    for row_y in chart_y..chart_y + chart_h {
+        if let Some(c) = buf.cell_mut((marker_x, row_y)) {
+            c.set_char(if row_y == chart_y { top_char } else { '|' })
+                .set_style(style);
+        }
+    }
+}
+
+fn find_non_overlapping_tag_x(
+    preferred_x: u16,
+    tag_w: u16,
+    min_x: u16,
+    max_x: u16,
+    occupied: &[(u16, u16)],
+) -> Option<u16> {
+    if max_x < min_x {
+        return None;
+    }
+    let overlaps = |x: u16| -> bool {
+        let end = x + tag_w;
+        occupied.iter().any(|&(s, e)| x < e && end > s)
+    };
+    if !overlaps(preferred_x) {
+        return Some(preferred_x);
+    }
+    let max_dist = i32::from(max_x.saturating_sub(min_x));
+    for dist in 1..=max_dist {
+        for cand in [i32::from(preferred_x) + dist, i32::from(preferred_x) - dist] {
+            if cand >= i32::from(min_x) && cand <= i32::from(max_x) && !overlaps(cand as u16) {
+                return Some(cand as u16);
+            }
+        }
+    }
+    None
+}
+
+struct LegendMarker {
+    long: &'static str,
+    short: &'static str,
+    style: Style,
+}
+
 fn build_legend_line<'a>(
     app: &TuiApp,
     entry: &SessionListEntry,
+    events: &DerivedSessionEvents,
     area_width: u16,
-    sleep_ref_style: ratatui::style::Style,
+    sleep_ref_style: Style,
 ) -> Line<'a> {
     let ref_char = if app.theme.ascii { '-' } else { '┄' };
-    let hr_label = if app.theme.ascii { "* HR" } else { "● HR" };
-    let p_label = if app.theme.ascii {
-        "^ P(Sleep)"
-    } else {
-        "▲ P(Sleep)"
-    };
-    let mut spans = vec![
-        Span::styled(hr_label, app.theme.sparkline_curve()),
-        Span::styled("  ", app.theme.muted()),
-        Span::styled(p_label, app.theme.sparkline_sleep_ref()),
+    let has_cancel = !events.grace_cancel_ts_ms.is_empty();
+    let has_rapid_wake = !events.rapid_wake_ts_ms.is_empty();
+    let has_reverts = has_cancel || has_rapid_wake;
+    let has_manual = events.manual_onset_ts_ms.is_some();
+
+    let mut markers = vec![
+        LegendMarker {
+            long: "[O] Onset",
+            short: "[O]",
+            style: app.theme.warning(),
+        },
+        LegendMarker {
+            long: "[T] Trigger",
+            short: "[T]",
+            style: app.theme.danger(),
+        },
     ];
-    if let Some(qw) = entry.warmup_mu_hr {
-        spans.push(Span::styled("  ", app.theme.muted()));
-        spans.push(Span::styled(
-            format!("{ref_char} QW:{qw:.0}"),
-            app.theme.sparkline_qw_ref(),
-        ));
+    if has_manual || !has_reverts {
+        markers.push(LegendMarker {
+            long: "[M] Manual",
+            short: "[M]",
+            style: app.theme.success(),
+        });
     }
-    if let Some(sl) = entry.sleep_mu_hr
-        && area_width >= 52
-    {
-        spans.push(Span::styled("  ", app.theme.muted()));
-        spans.push(Span::styled(
-            format!("{ref_char} Sleep:{sl:.0}"),
-            sleep_ref_style,
-        ));
+    if has_cancel {
+        markers.push(LegendMarker {
+            long: "[C] Cancel",
+            short: "[C]",
+            style: app.theme.primary(),
+        });
     }
-    spans.push(Span::styled("  ", app.theme.muted()));
-    if area_width >= 66 {
-        spans.push(Span::styled("[O] Onset ", app.theme.warning()));
-        spans.push(Span::styled("[T] Trigger ", app.theme.danger()));
-        spans.push(Span::styled("[M] Manual", app.theme.success()));
-    } else {
-        spans.push(Span::styled("[O] ", app.theme.warning()));
-        spans.push(Span::styled("[T] ", app.theme.danger()));
-        spans.push(Span::styled("[M]", app.theme.success()));
+    if has_rapid_wake {
+        markers.push(LegendMarker {
+            long: "[R] Rapid Wake",
+            short: "[R]",
+            style: app.theme.alert_strip(false),
+        });
+    }
+
+    let avail_w = usize::from(area_width.saturating_sub(2));
+    let wide = area_width >= 66;
+    let mut use_long = wide;
+    let mut include_qw = entry.warmup_mu_hr.is_some();
+    let mut include_sleep = entry.sleep_mu_hr.is_some()
+        && ((!has_reverts && area_width >= 52) || (has_reverts && wide));
+    let mut compact_curve = false;
+    let mut marker_sep = " ";
+    let prefix_sep = if has_reverts { " " } else { "  " };
+
+    struct MeasuredLegend {
+        prefixes: Vec<(String, Style)>,
+        markers: Vec<(&'static str, Style)>,
+        total_w: usize,
+    }
+
+    let measure = |use_long: bool,
+                   include_qw: bool,
+                   include_sleep: bool,
+                   compact_curve: bool,
+                   m_sep: &str|
+     -> MeasuredLegend {
+        let (hr_lbl, p_lbl) = match (app.theme.ascii, compact_curve) {
+            (true, false) => ("* HR", "^ P(Sleep)"),
+            (true, true) => ("*HR", "^P(S)"),
+            (false, false) => ("● HR", "▲ P(Sleep)"),
+            (false, true) => ("●HR", "▲P(S)"),
+        };
+        let mut prefixes = vec![
+            (hr_lbl.to_string(), app.theme.sparkline_curve()),
+            (p_lbl.to_string(), app.theme.sparkline_sleep_ref()),
+        ];
+        if include_qw && let Some(qw) = entry.warmup_mu_hr {
+            prefixes.push((
+                format!("{ref_char} QW:{qw:.0}"),
+                app.theme.sparkline_qw_ref(),
+            ));
+        }
+        if include_sleep && let Some(sl) = entry.sleep_mu_hr {
+            prefixes.push((format!("{ref_char} Sleep:{sl:.0}"), sleep_ref_style));
+        }
+        let m_texts: Vec<(&'static str, Style)> = markers
+            .iter()
+            .map(|m| (if use_long { m.long } else { m.short }, m.style))
+            .collect();
+        let p_len: usize = prefixes.iter().map(|(s, _)| s.chars().count()).sum();
+        let m_len: usize = m_texts.iter().map(|(s, _)| s.chars().count()).sum();
+        let total_w = p_len
+            + prefix_sep.len() * prefixes.len()
+            + m_len
+            + m_sep.len() * m_texts.len().saturating_sub(1);
+        MeasuredLegend {
+            prefixes,
+            markers: m_texts,
+            total_w,
+        }
+    };
+
+    if has_reverts {
+        let mut total = measure(
+            use_long,
+            include_qw,
+            include_sleep,
+            compact_curve,
+            marker_sep,
+        )
+        .total_w;
+        if total > avail_w && include_sleep {
+            include_sleep = false;
+            total = measure(
+                use_long,
+                include_qw,
+                include_sleep,
+                compact_curve,
+                marker_sep,
+            )
+            .total_w;
+        }
+        if total > avail_w && use_long {
+            use_long = false;
+            total = measure(
+                use_long,
+                include_qw,
+                include_sleep,
+                compact_curve,
+                marker_sep,
+            )
+            .total_w;
+        }
+        if total > avail_w && include_qw {
+            include_qw = false;
+            total = measure(
+                use_long,
+                include_qw,
+                include_sleep,
+                compact_curve,
+                marker_sep,
+            )
+            .total_w;
+        }
+        if total > avail_w {
+            marker_sep = "";
+            total = measure(
+                use_long,
+                include_qw,
+                include_sleep,
+                compact_curve,
+                marker_sep,
+            )
+            .total_w;
+        }
+        if total > avail_w {
+            compact_curve = true;
+        }
+    }
+
+    let mut measured = measure(
+        use_long,
+        include_qw,
+        include_sleep,
+        compact_curve,
+        marker_sep,
+    );
+    // Preserve `[T] Trigger` on wide terminals (`>= 66`) even if other markers had to compact
+    if wide && !use_long {
+        for (idx, item) in measured.markers.iter_mut().enumerate() {
+            if markers[idx].short == "[T]" {
+                let candidate_extra =
+                    markers[idx].long.chars().count() - markers[idx].short.chars().count();
+                if measured.total_w + candidate_extra <= avail_w {
+                    item.0 = markers[idx].long;
+                    measured.total_w += candidate_extra;
+                }
+            }
+        }
+    }
+
+    let mut spans = Vec::new();
+    for (idx, (text, style)) in measured.prefixes.into_iter().enumerate() {
+        if idx > 0 {
+            spans.push(Span::styled(prefix_sep, app.theme.muted()));
+        }
+        spans.push(Span::styled(text, style));
+    }
+    spans.push(Span::styled(prefix_sep, app.theme.muted()));
+    for (idx, (text, style)) in measured.markers.into_iter().enumerate() {
+        if idx > 0 && !marker_sep.is_empty() {
+            spans.push(Span::styled(marker_sep, app.theme.muted()));
+        }
+        spans.push(Span::styled(text, style));
     }
     Line::from(spans)
 }

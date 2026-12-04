@@ -2798,3 +2798,198 @@ fn test_session_closed_with_empty_epochs_preserves_loaded_epochs_for_selected_se
         })
     );
 }
+
+#[test]
+fn test_history_pruned_epochs_surface_nonzero_revert_and_snooze_counters() {
+    let start_ts = 1_700_100_000_000i64;
+    let end_ts = start_ts + 4 * 3_600_000;
+
+    // 1. Pruned-epoch session with cleared onset/trigger but non-zero cancel/rapid-wake/snooze counters
+    let mut s_pruned = make_history_session(
+        "sess-pruned-counters",
+        "Polar H10",
+        start_ts,
+        end_ts,
+        SessionStatus::Closed,
+        240,
+    );
+    s_pruned.onset_confirmed_ts_ms = None;
+    s_pruned.sleeping_ts_ms = None;
+    s_pruned.sleep_mu_hr = None;
+    s_pruned.fp_count = 1;
+    let mut d_pruned = make_session_detail(&s_pruned, Vec::new());
+    d_pruned.session.epochs_count = 240;
+    d_pruned.session.grace_cancel_count = 2;
+    d_pruned.session.rapid_wake_fp_count = 1;
+    d_pruned.session.snooze_count = 3;
+
+    // 2. Pruned-epoch session with all zero counters and no timestamps -> omits Events:
+    let mut s_pruned_clean = make_history_session(
+        "sess-pruned-clean",
+        "Polar H10",
+        start_ts - 86_400_000,
+        end_ts - 86_400_000,
+        SessionStatus::Closed,
+        240,
+    );
+    s_pruned_clean.onset_confirmed_ts_ms = None;
+    s_pruned_clean.sleeping_ts_ms = None;
+    s_pruned_clean.sleep_mu_hr = None;
+    let mut d_pruned_clean = make_session_detail(&s_pruned_clean, Vec::new());
+    d_pruned_clean.session.epochs_count = 240;
+
+    let mut app = TuiApp::new(false, false, false);
+    app.daemon_connected = true;
+    app.active_tab = Tab::History;
+    app.history_sessions = vec![s_pruned, s_pruned_clean];
+    app.selected_session_idx = 0;
+    app.selected_session_detail = Some(d_pruned);
+
+    for (w, h) in [(110, 24), (80, 24), (60, 18)] {
+        let mut term = Terminal::new(TestBackend::new(w, h)).unwrap();
+        term.draw(|f| app.render(f.area(), f.buffer_mut())).unwrap();
+        let out = buffer_to_string(term.backend().buffer());
+        assert!(
+            out.contains("Events:")
+                && out.contains("cancels=2")
+                && out.contains("rapid_wake=1")
+                && out.contains("snoozes=3"),
+            "Pruned-epoch session ({w}x{h}) must surface non-zero revert/snooze counters in Events::\n{out}"
+        );
+        assert!(
+            out.contains("Epochs were pruned"),
+            "Pruned-epoch session ({w}x{h}) must still show pruned trace notice:\n{out}"
+        );
+    }
+
+    // Switch to clean pruned session -> Events: must be omitted
+    app.selected_session_idx = 1;
+    app.selected_session_detail = Some(d_pruned_clean);
+    let mut term = Terminal::new(TestBackend::new(80, 24)).unwrap();
+    term.draw(|f| app.render(f.area(), f.buffer_mut())).unwrap();
+    let clean_out = buffer_to_string(term.backend().buffer());
+    assert!(
+        !clean_out.contains("Events:"),
+        "Pruned-epoch session with zero counters and no timestamps must omit Events::\n{clean_out}"
+    );
+}
+
+#[test]
+fn test_history_offline_sqlite_retroactive_revert_events() {
+    let temp = TempDir::new().unwrap();
+    let (paths, env) = make_test_paths(&temp);
+    fs::create_dir_all(&paths.data_dir).unwrap();
+
+    let start_dt = chrono::Local
+        .with_ymd_and_hms(2026, 1, 14, 23, 0, 0)
+        .single()
+        .unwrap();
+    let start_ts = start_dt.timestamp_millis();
+    let cancel_ts = start_ts + 25 * 60_000;
+    let second_onset_ts = start_ts + 45 * 60_000;
+    let trigger_ts = start_ts + 50 * 60_000;
+    let rapid_wake_ts = start_ts + 55 * 60_000;
+    let end_ts = start_ts + 80 * 60_000;
+
+    {
+        let db_file = bpmute::storage::db_path_in_data_dir(&paths.data_dir);
+        let db_lock = bpmute::storage::lock_path_in_data_dir(&paths.data_dir);
+        let mut store = bpmute::storage::LedgerStore::open_read_write(&db_file, &db_lock).unwrap();
+        let wid = store
+            .upsert_wearable(
+                &bpmute::storage::WearableDescriptor {
+                    mac: "AA:BB:CC:DD:EE:75".into(),
+                    address_type: "public".into(),
+                    alias: Some("RetroBand".into()),
+                    advertised_name: None,
+                    supports_rr: true,
+                    supports_contact: true,
+                },
+                start_ts,
+            )
+            .unwrap();
+        let sid = store
+            .open_session(&bpmute::storage::OpenSessionRequest {
+                wearable_id: wid,
+                start_ts_ms: start_ts,
+                detection_sensitivity: Sensitivity::Balanced,
+            })
+            .unwrap();
+
+        let states = [
+            (0, DetectorState::Warmup),
+            (15, DetectorState::Monitoring),
+            (20, DetectorState::Candidate),
+            (22, DetectorState::Confirmed),
+            (25, DetectorState::Monitoring), // Confirmed -> Monitoring ([C])
+            (40, DetectorState::Candidate),
+            (45, DetectorState::Confirmed),
+            (50, DetectorState::Sleeping),
+            (55, DetectorState::Monitoring), // Sleeping -> Monitoring ([R])
+            (80, DetectorState::Monitoring),
+        ];
+        for (idx, (min, state)) in states.iter().enumerate() {
+            let mut ep = make_test_epoch(1, start_ts + (*min) * 60_000, 62.0, 0.4, 70.0);
+            ep.state = *state;
+            store
+                .append_epoch_and_raw(&sid, Some((idx as u32, &ep)), &[])
+                .unwrap();
+        }
+
+        let mut summary = make_session_summary(1, start_ts, end_ts, false);
+        summary.candidate_ts_ms = None;
+        summary.confirmed_ts_ms = None;
+        summary.sleeping_ts_ms = None;
+        summary.sleep_mu_hr = None;
+        summary.onset_hr_bpm = None;
+        summary.grace_cancel_count = 1;
+        summary.rapid_wake_fp_count = 1;
+        summary.epochs_count = states.len();
+        store
+            .close_session_and_recompute(
+                &bpmute::storage::CloseSessionRequest {
+                    session_id: sid,
+                    summary,
+                    trigger_power_action: PowerAction::None,
+                    rapid_resume_within_5m: false,
+                },
+                end_ts,
+            )
+            .unwrap();
+    }
+
+    let mut offline_app = TuiApp::new(false, false, false);
+    offline_app.set_offline_paths(paths);
+    offline_app.load_offline_data(&env);
+    offline_app.active_tab = Tab::History;
+
+    let mut term = Terminal::new(TestBackend::new(110, 24)).unwrap();
+    term.draw(|f| offline_app.render(f.area(), f.buffer_mut()))
+        .unwrap();
+    let buf = term.backend().buffer();
+    let out = buffer_to_string(buf);
+
+    let hhmm = |ts: i64| {
+        chrono::Local
+            .timestamp_millis_opt(ts)
+            .single()
+            .unwrap()
+            .format("%H:%M")
+            .to_string()
+    };
+    assert!(
+        out.contains(&format!("[O] {}", hhmm(second_onset_ts)))
+            && out.contains(&format!("[T] {}", hhmm(trigger_ts)))
+            && out.contains(&format!("[C] {}", hhmm(cancel_ts)))
+            && out.contains(&format!("[R] {}", hhmm(rapid_wake_ts)))
+            && out.contains("cancels=1")
+            && out.contains("rapid_wake=1"),
+        "Offline SQLite session must retroactively render derived onset/trigger/revert timestamps and counters:\n{out}"
+    );
+    let (_, top_row) = find_text_coords(buf, "100%").expect("top P(Sleep) label");
+    assert!(
+        find_text_coords_in_row(buf, top_row - 1, "[C]").is_some()
+            && find_text_coords_in_row(buf, top_row - 1, "[R]").is_some(),
+        "Offline SQLite session chart must render [C] and [R] markers:\n{out}"
+    );
+}

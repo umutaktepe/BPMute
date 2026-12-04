@@ -1,6 +1,7 @@
 use chrono::{Local, TimeZone};
 use ratatui::buffer::Buffer;
 use ratatui::layout::{Constraint, Direction, Layout, Rect};
+use ratatui::style::Style;
 use ratatui::text::{Line, Span};
 use ratatui::widgets::{Paragraph, Widget};
 
@@ -12,8 +13,122 @@ use super::history_modals::{
 };
 use crate::calibration::{CalibrationBoundaryRecord, FeedbackVerdict};
 use crate::logging::format_wearable_label;
-use crate::sleep_engine::SessionEndReason;
+use crate::sleep_engine::{DetectorState, SessionEndReason};
 use crate::storage::{SessionFullDetail, SessionListEntry, SessionStatus};
+
+/// Event timestamps and revert counts derived from a session summary and its persisted `Epochs`.
+#[derive(Debug, Default)]
+pub(super) struct DerivedSessionEvents {
+    pub(super) onset_ts_ms: Vec<i64>,
+    pub(super) trigger_ts_ms: Vec<i64>,
+    pub(super) manual_onset_ts_ms: Option<i64>,
+    pub(super) grace_cancel_ts_ms: Vec<i64>,
+    pub(super) rapid_wake_ts_ms: Vec<i64>,
+    pub(super) grace_cancel_count: u8,
+    pub(super) rapid_wake_fp_count: u8,
+    pub(super) snooze_count: u8,
+}
+
+/// Derives sleep-onset, trigger, manual, and revert transition timestamps from session metadata and `Epochs`.
+pub(super) fn derive_session_events(
+    entry: &SessionListEntry,
+    detail_opt: Option<&SessionFullDetail>,
+) -> DerivedSessionEvents {
+    let manual_onset_ts_ms = detail_opt
+        .and_then(|d| d.feedback.as_ref())
+        .or(entry.feedback.as_ref())
+        .and_then(|fb| fb.manual_onset_ts_ms);
+
+    let (grace_cancel_count, rapid_wake_fp_count, snooze_count) = detail_opt
+        .map(|d| {
+            (
+                d.session.grace_cancel_count,
+                d.session.rapid_wake_fp_count,
+                d.session.snooze_count,
+            )
+        })
+        .unwrap_or((0, 0, 0));
+
+    let mut grace_cancel_ts_ms = Vec::new();
+    let mut rapid_wake_ts_ms = Vec::new();
+    let mut confirmed_entries = Vec::new();
+    let mut sleeping_entries = Vec::new();
+
+    if let Some(detail) = detail_opt {
+        let mut prev_state: Option<DetectorState> = None;
+        for ep in &detail.epochs {
+            if prev_state != Some(DetectorState::Confirmed) && ep.state == DetectorState::Confirmed
+            {
+                confirmed_entries.push(ep.ts_ms);
+            }
+            if prev_state != Some(DetectorState::Sleeping) && ep.state == DetectorState::Sleeping {
+                sleeping_entries.push(ep.ts_ms);
+            }
+            match (prev_state, ep.state) {
+                (Some(DetectorState::Confirmed), DetectorState::Monitoring) => {
+                    grace_cancel_ts_ms.push(ep.ts_ms);
+                }
+                (Some(DetectorState::Sleeping), DetectorState::Monitoring) => {
+                    rapid_wake_ts_ms.push(ep.ts_ms);
+                }
+                _ => {}
+            }
+            prev_state = Some(ep.state);
+        }
+    }
+
+    let summary_onset = entry
+        .onset_confirmed_ts_ms
+        .or_else(|| detail_opt.and_then(|d| d.session.onset_confirmed_ts_ms));
+    let summary_trigger = entry
+        .sleeping_ts_ms
+        .or_else(|| detail_opt.and_then(|d| d.session.sleeping_ts_ms));
+
+    let has_revert = !grace_cancel_ts_ms.is_empty() || !rapid_wake_ts_ms.is_empty();
+    let onset_ts_ms =
+        merge_summary_and_derived_marks(summary_onset, &confirmed_entries, has_revert);
+    let trigger_ts_ms = merge_summary_and_derived_marks(
+        summary_trigger,
+        &sleeping_entries,
+        !rapid_wake_ts_ms.is_empty(),
+    );
+
+    DerivedSessionEvents {
+        onset_ts_ms,
+        trigger_ts_ms,
+        manual_onset_ts_ms,
+        grace_cancel_ts_ms,
+        rapid_wake_ts_ms,
+        grace_cancel_count,
+        rapid_wake_fp_count,
+        snooze_count,
+    }
+}
+
+fn merge_summary_and_derived_marks(
+    summary_ts: Option<i64>,
+    derived_entries: &[i64],
+    include_derived: bool,
+) -> Vec<i64> {
+    if !include_derived {
+        return summary_ts.into_iter().collect();
+    }
+    let mut marks = derived_entries.to_vec();
+    if let Some(ts) = summary_ts {
+        // Avoid duplicating an epoch-derived entry that matches the authoritative summary mark.
+        if marks
+            .last()
+            .is_some_and(|&last| (last - ts).abs() <= 30_000)
+        {
+            if let Some(last) = marks.last_mut() {
+                *last = ts;
+            }
+        } else {
+            marks.push(ts);
+        }
+    }
+    marks
+}
 
 /// Layout metadata emitted by `render_history` so `TuiApp` can clamp chart inspection bounds.
 #[derive(Debug, Default, Clone, Copy, PartialEq, Eq)]
@@ -307,7 +422,8 @@ fn render_detail_pane(
         .as_ref()
         .filter(|d| d.session.id == entry.id);
 
-    let header_lines = build_detail_header(entry, detail_opt, app);
+    let derived = derive_session_events(entry, detail_opt);
+    let header_lines = build_detail_header(entry, detail_opt, &derived, app, inner.width);
     let header_height = (header_lines.len() as u16).min(inner.height);
 
     for (idx, line) in header_lines.iter().enumerate() {
@@ -324,16 +440,46 @@ fn render_detail_pane(
             width: inner.width,
             height: inner.bottom().saturating_sub(chart_y),
         };
-        let chart_plot_width = render_epoch_chart(app, entry, detail_opt, chart_area, buf, hit_map);
+        let chart_plot_width =
+            render_epoch_chart(app, entry, detail_opt, &derived, chart_area, buf, hit_map);
         return HistoryRenderResult { chart_plot_width };
     }
     HistoryRenderResult::default()
 }
 
+struct HeaderEventToken {
+    label: &'static str,
+    value: String,
+    style: Style,
+}
+
+fn push_unique_hhmm_tokens(
+    tokens: &mut Vec<HeaderEventToken>,
+    timestamps: &[i64],
+    label: &'static str,
+    style: Style,
+) {
+    let mut seen: Vec<String> = Vec::new();
+    for &ts in timestamps {
+        if let Some(hhmm) = format_local_hhmm(ts)
+            && !seen.contains(&hhmm)
+        {
+            seen.push(hhmm.clone());
+            tokens.push(HeaderEventToken {
+                label,
+                value: format!(" {hhmm}"),
+                style,
+            });
+        }
+    }
+}
+
 fn build_detail_header<'a>(
     entry: &'a SessionListEntry,
     detail_opt: Option<&'a SessionFullDetail>,
+    derived: &DerivedSessionEvents,
     app: &TuiApp,
+    inner_width: u16,
 ) -> Vec<Line<'a>> {
     let mut lines = Vec::new();
 
@@ -413,32 +559,85 @@ fn build_detail_header<'a>(
     }
     lines.push(Line::from(metrics_spans));
 
-    // Events summary line when at least one marker timestamp is present
-    let manual_onset_ts_ms = detail_opt
-        .and_then(|d| d.feedback.as_ref())
-        .or(entry.feedback.as_ref())
-        .and_then(|fb| fb.manual_onset_ts_ms);
-    let event_items = [
-        (entry.onset_confirmed_ts_ms, "[O]", app.theme.warning()),
-        (entry.sleeping_ts_ms, "[T]", app.theme.danger()),
-        (manual_onset_ts_ms, "[M]", app.theme.success()),
-    ];
-    let mut event_spans: Vec<Span<'a>> = Vec::new();
-    for (ts_opt, tag, tag_style) in event_items {
-        if let Some(ts) = ts_opt
-            && let Some(hhmm) = format_local_hhmm(ts)
-        {
-            if event_spans.is_empty() {
-                event_spans.push(Span::styled(" Events: ", app.theme.muted()));
-            } else {
-                event_spans.push(Span::styled("  ", app.theme.muted()));
-            }
-            event_spans.push(Span::styled(tag, tag_style));
-            event_spans.push(Span::styled(format!(" {hhmm}"), app.theme.base()));
+    // Events summary line(s) when at least one marker timestamp or non-zero revert/snooze counter is present
+    let mut event_tokens: Vec<HeaderEventToken> = Vec::new();
+    push_unique_hhmm_tokens(
+        &mut event_tokens,
+        &derived.onset_ts_ms,
+        "[O]",
+        app.theme.warning(),
+    );
+    push_unique_hhmm_tokens(
+        &mut event_tokens,
+        &derived.trigger_ts_ms,
+        "[T]",
+        app.theme.danger(),
+    );
+    if let Some(ts) = derived.manual_onset_ts_ms
+        && let Some(hhmm) = format_local_hhmm(ts)
+    {
+        event_tokens.push(HeaderEventToken {
+            label: "[M]",
+            value: format!(" {hhmm}"),
+            style: app.theme.success(),
+        });
+    }
+    push_unique_hhmm_tokens(
+        &mut event_tokens,
+        &derived.grace_cancel_ts_ms,
+        "[C]",
+        app.theme.primary(),
+    );
+    push_unique_hhmm_tokens(
+        &mut event_tokens,
+        &derived.rapid_wake_ts_ms,
+        "[R]",
+        app.theme.alert_strip(false),
+    );
+    for (count, label, style) in [
+        (derived.grace_cancel_count, "cancels=", app.theme.primary()),
+        (
+            derived.rapid_wake_fp_count,
+            "rapid_wake=",
+            app.theme.alert_strip(false),
+        ),
+        (derived.snooze_count, "snoozes=", app.theme.warning()),
+    ] {
+        if count > 0 {
+            event_tokens.push(HeaderEventToken {
+                label,
+                value: count.to_string(),
+                style,
+            });
         }
     }
-    if !event_spans.is_empty() {
-        lines.push(Line::from(event_spans));
+
+    if !event_tokens.is_empty() {
+        let max_w = usize::from(inner_width.max(20));
+        let mut current_spans = vec![Span::styled(" Events: ", app.theme.muted())];
+        let mut current_w = 9usize;
+        let mut has_line_tokens = false;
+        for tok in event_tokens {
+            let tok_w = tok.label.chars().count() + tok.value.chars().count();
+            let sep_w = if has_line_tokens { 2 } else { 0 };
+            if has_line_tokens && current_w + sep_w + tok_w > max_w {
+                lines.push(Line::from(current_spans));
+                current_spans = vec![Span::styled("         ", app.theme.muted())];
+                current_w = 9;
+                has_line_tokens = false;
+            }
+            if has_line_tokens {
+                current_spans.push(Span::styled("  ", app.theme.muted()));
+                current_w += 2;
+            }
+            current_spans.push(Span::styled(tok.label, tok.style));
+            current_spans.push(Span::styled(tok.value, app.theme.base()));
+            current_w += tok_w;
+            has_line_tokens = true;
+        }
+        if has_line_tokens {
+            lines.push(Line::from(current_spans));
+        }
     }
 
     // Feedback summary line if present
